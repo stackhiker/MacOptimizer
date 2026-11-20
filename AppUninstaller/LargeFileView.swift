@@ -513,11 +513,10 @@ struct LargeFileView: View {
                 
                 Spacer()
                 
-                Button(loc.text("查看日志", "View Log")) {
-                    // Log action
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 20)
+                Text(loc.text("清理结果", "Cleanup Result"))
+                    .font(.caption)
+                    .foregroundColor(.secondaryText)
+                    .padding(.bottom, 20)
             }
             .frame(width: 300)
             
@@ -531,21 +530,24 @@ struct LargeFileView: View {
                         icon: "ladybug", 
                         title: loc.text("扫描并查找恶意软件", "Scan for Malware"),
                         desc: loc.text("检测可能潜伏在...", "Detect latent threats..."),
-                        btn: loc.text("运行深度扫描", "Run Deep Scan")
+                        btn: loc.text("运行深度扫描", "Run Deep Scan"),
+                        destination: .malware
                     )
                     
                     recommendationCard(
                         icon: "puzzlepiece.extension", 
                         title: loc.text("管理扩展程序", "Manage Extensions"),
                         desc: loc.text("包括插件、小部件...", "Includes plugins..."),
-                        btn: loc.text("查看扩展程序", "View Extensions")
+                        btn: loc.text("查看扩展程序", "View Extensions"),
+                        destination: .extensions
                     )
                     
                     recommendationCard(
                         icon: "wrench.and.screwdriver", 
                         title: loc.text("维护您的 Mac", "Maintain your Mac"),
                         desc: loc.text("运行一组脚本...", "Run scripts..."),
-                        btn: loc.text("运行维护", "Run Maintenance")
+                        btn: loc.text("运行维护", "Run Maintenance"),
+                        destination: .maintenance
                     )
                 }
                 
@@ -581,10 +583,8 @@ struct LargeFileView: View {
                             .cornerRadius(8)
                     }
                     
-                    Button(action: {
-                        // Share logic
-                    }) {
-                        Label(loc.text("分享成果", "Share Result"), systemImage: "square.and.arrow.up")
+                    Button(action: copyCleanupSummary) {
+                        Label(loc.text("复制摘要", "Copy Summary"), systemImage: "doc.on.doc")
                             .padding(.horizontal, 20)
                             .padding(.vertical, 10)
                             .background(Color.white.opacity(0.1))
@@ -617,7 +617,13 @@ struct LargeFileView: View {
         .background(Color.black.opacity(0.2)) // Darker BG for overlay effect
     }
     
-    private func recommendationCard(icon: String, title: String, desc: String, btn: String) -> some View {
+    private func recommendationCard(
+        icon: String,
+        title: String,
+        desc: String,
+        btn: String,
+        destination: AppModule
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Image(systemName: icon)
                 .font(.title2)
@@ -629,7 +635,9 @@ struct LargeFileView: View {
                 .foregroundColor(.secondaryText)
                 .lineLimit(3)
             Spacer()
-            Button(action: {}) {
+            Button {
+                selectedModule = destination
+            } label: {
                 Text(btn)
                     .font(.caption)
                     .foregroundColor(.black)
@@ -643,5 +651,14 @@ struct LargeFileView: View {
         .frame(width: 140, height: 200)
         .background(Color.white.opacity(0.1))
         .cornerRadius(12)
+    }
+
+    private func copyCleanupSummary() {
+        let summary = loc.text(
+            "MacOptimizer 已将 \(ByteCountFormatter.string(fromByteCount: scanner.cleanedSize, countStyle: .file)) 移至废纸篓。",
+            "MacOptimizer moved \(ByteCountFormatter.string(fromByteCount: scanner.cleanedSize, countStyle: .file)) to Trash."
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(summary, forType: .string)
     }
 }

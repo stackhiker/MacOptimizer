@@ -88,6 +88,21 @@ private actor LargeFileScanAccumulator {
     }
 }
 
+/// Shared recursion policy for every large-file entry point.
+enum LargeFileTraversalPolicy {
+    static let excludedDirectoryNames: Set<String> = ["Library", ".Trash", ".git"]
+
+    static func shouldPrune(
+        _ url: URL,
+        isDirectory: Bool,
+        isPackage: Bool,
+        isSymbolicLink: Bool
+    ) -> Bool {
+        guard isDirectory else { return false }
+        return isPackage || isSymbolicLink || excludedDirectoryNames.contains(url.lastPathComponent)
+    }
+}
+
 class LargeFileScanner: ObservableObject {
     @Published var foundFiles: [FileItem] = []
     @Published var isScanning = false
@@ -177,9 +192,6 @@ class LargeFileScanner: ObservableObject {
             ? fileManager.homeDirectoryForCurrentUser
             : requestedScanRoot
         
-        // Critical directories to exclude from recursion
-        let excludedDirs: Set<String> = ["Library", ".Trash", ".git"]
-        
         let accumulator = LargeFileScanAccumulator()
         let scanStartTime = Date()
 
@@ -200,18 +212,24 @@ class LargeFileScanner: ObservableObject {
                 let batch = topLevelItems[offset..<min(offset + 4, topLevelItems.count)]
                 await withTaskGroup(of: Void.self) { group in
                     for itemURL in batch {
-                        let name = itemURL.lastPathComponent
-                        if excludedDirs.contains(name) { continue }
-
-                        let resourceValues = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                        let resourceValues = try? itemURL.resourceValues(
+                            forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
+                        )
                         let isDirectory = resourceValues?.isDirectory ?? false
                         let isPackage = resourceValues?.isPackage ?? false
+                        let isSymbolicLink = resourceValues?.isSymbolicLink ?? false
+
+                        if LargeFileTraversalPolicy.shouldPrune(
+                            itemURL,
+                            isDirectory: isDirectory,
+                            isPackage: isPackage,
+                            isSymbolicLink: isSymbolicLink
+                        ) { continue }
 
                         if isDirectory && !isPackage {
                             group.addTask {
                                 await self.scanDirectoryRecursively(
                                     itemURL,
-                                    excludedDirs: excludedDirs,
                                     accumulator: accumulator,
                                     scanStartTime: scanStartTime
                                 )
@@ -257,7 +275,6 @@ class LargeFileScanner: ObservableObject {
 
     private func scanDirectoryRecursively(
         _ directory: URL,
-        excludedDirs: Set<String>,
         accumulator: LargeFileScanAccumulator,
         scanStartTime: Date
     ) async {
@@ -273,7 +290,7 @@ class LargeFileScanner: ObservableObject {
         
         guard let enumerator = fileManager.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey, .contentAccessDateKey, .isRegularFileKey, .isSymbolicLinkKey],
+            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey, .contentAccessDateKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey],
             options: options
         ) else { return }
         
@@ -283,16 +300,20 @@ class LargeFileScanner: ObservableObject {
             pendingCount += 1
             currentPath = fileURL.path
             
-            // Exclusion check
-            if excludedDirs.contains(fileURL.lastPathComponent) {
-                enumerator.skipDescendants()
-                continue
-            }
-            
             do {
-                let resourceValues = try fileURL.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey, .contentAccessDateKey, .isRegularFileKey, .isSymbolicLinkKey])
+                let resourceValues = try fileURL.resourceValues(
+                    forKeys: [.fileSizeKey, .isDirectoryKey, .contentAccessDateKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey]
+                )
                 
                 if let isDirectory = resourceValues.isDirectory, isDirectory {
+                    if LargeFileTraversalPolicy.shouldPrune(
+                        fileURL,
+                        isDirectory: true,
+                        isPackage: resourceValues.isPackage ?? false,
+                        isSymbolicLink: resourceValues.isSymbolicLink ?? false
+                    ) {
+                        enumerator.skipDescendants()
+                    }
                     continue
                 }
                 

@@ -357,6 +357,8 @@ class MaintenanceService: ObservableObject {
     @Published var showSnapshotSelector = false
     
     private let taskExecutor: (@MainActor (MaintenanceTask) async -> TaskResult)?
+    private let commandRunner = MaintenanceCommandRunner()
+    private let fileCleanupCancellation = MaintenanceCancellationToken()
 
     init(taskExecutor: (@MainActor (MaintenanceTask) async -> TaskResult)? = nil) {
         self.taskExecutor = taskExecutor
@@ -429,6 +431,7 @@ class MaintenanceService: ObservableObject {
         // must not reset cancellation or confirmations for the running batch.
         isRunning = true
         runWasCancelled = false
+        fileCleanupCancellation.reset()
         completedTasks = []
         taskResults = []
         userConfirmed = false
@@ -496,6 +499,8 @@ class MaintenanceService: ObservableObject {
     func stopRunningTasks() {
         guard isRunning else { return }
         runWasCancelled = true
+        commandRunner.cancel()
+        fileCleanupCancellation.cancel()
         userConfirmed = false
         showConfirmDialog = false
     }
@@ -598,10 +603,13 @@ class MaintenanceService: ObservableObject {
 
     private func cleanMaintenanceFiles(root: URL, kind: MaintenanceFileCleaner.Kind) async -> (success: Bool, message: String, details: String?) {
         let loc = LocalizationManager.shared
-        let cleaner = MaintenanceFileCleaner(isOwnerRunning: { owner in
-            NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == owner }
-        })
-        let result = cleaner.clean(root: root, kind: kind, isCancelled: { self.runWasCancelled || Task.isCancelled })
+        let runningOwners = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        let result = await MaintenanceFileCleaner.cleanOffMain(
+            root: root,
+            kind: kind,
+            runningOwnerBundleIDs: runningOwners,
+            cancellation: fileCleanupCancellation
+        )
         let size = ByteCountFormatter.string(fromByteCount: result.movedBytes, countStyle: .file)
         let message = loc.text("已将 \(result.movedCount) 个文件（\(size)）移到废纸篓。", "Moved \(result.movedCount) files (\(size)) to Trash.")
         var details = loc.text("清空废纸篓后才会释放磁盘空间。", "Disk space is released after emptying Trash.")
@@ -615,11 +623,11 @@ class MaintenanceService: ObservableObject {
     // MARK: - 刷新 DNS 缓存
     private func flushDNS() async -> (success: Bool, message: String, details: String?) {
         let loc = LocalizationManager.shared
-        let flush = runCheckedMaintenanceCommand("/usr/bin/dscacheutil", ["-flushcache"])
+        let flush = await commandRunner.run("/usr/bin/dscacheutil", ["-flushcache"])
         guard !runWasCancelled && !Task.isCancelled else {
             return (false, loc.text("操作已停止", "Operation Stopped"), nil)
         }
-        let responder = runCheckedMaintenanceCommand("/usr/bin/killall", ["-HUP", "mDNSResponder"])
+        let responder = await commandRunner.run("/usr/bin/killall", ["-HUP", "mDNSResponder"])
         let success = flush.success && responder.success
         let errors = [flush, responder].filter { !$0.success }.map { $0.output }.filter { !$0.isEmpty }
         return (success,
@@ -644,7 +652,11 @@ class MaintenanceService: ObservableObject {
               database.standardizedFileURL.path == database.resolvingSymlinksInPath().path else {
             return (false, loc.text("未找到可维护的邮件数据库", "No Mail Database Available"), nil)
         }
-        let result = runCheckedMaintenanceCommand("/usr/bin/sqlite3", [database.path, ".timeout 3000", "VACUUM; REINDEX;"])
+        let result = await commandRunner.run(
+            "/usr/bin/sqlite3",
+            [database.path, ".timeout 3000", "VACUUM; REINDEX;"],
+            timeout: 120
+        )
         return (result.success,
                 result.success ? loc.text("邮件数据库维护完成", "Mail Database Maintenance Complete") : loc.text("邮件数据库维护失败", "Mail Database Maintenance Failed"),
                 result.success ? loc.text("邮件及下载附件已保留。", "Mail and downloaded attachments were kept.") : result.output)
@@ -656,21 +668,12 @@ class MaintenanceService: ObservableObject {
         // 重建用户主目录的 Spotlight 索引
         let homePath = FileManager.default.homeDirectoryForCurrentUser.path
         
-        let mdutil = Process()
-        mdutil.executableURL = URL(fileURLWithPath: "/usr/bin/mdutil")
-        mdutil.arguments = ["-E", homePath]
-        try? mdutil.run()
-        mdutil.waitUntilExit()
-        
-        let success = mdutil.terminationStatus == 0
-        
-        // 强制重新索引
-        let mdimport = Process()
-        mdimport.executableURL = URL(fileURLWithPath: "/usr/bin/mdimport")
-        mdimport.arguments = [homePath]
-        try? mdimport.run()
-        // 不等待完成，因为索引需要很长时间
-        
+        let mdutil = await commandRunner.run("/usr/bin/mdutil", ["-E", homePath])
+        let success = mdutil.success
+
+        // `mdutil -E` already schedules Spotlight's managed background rebuild.
+        // Starting a second untracked `mdimport` process duplicates work and
+        // cannot be stopped from this UI.
         if success {
             return (true, loc.text("索引重建已启动", "Reindexing Started"), loc.text("Spotlight 将在后台重新索引您的文件", "Spotlight will reindex your files in the background"))
         } else {
@@ -700,7 +703,7 @@ class MaintenanceService: ObservableObject {
     // MARK: - 清理时间机器快照
     private func cleanTimeMachine() async -> (success: Bool, message: String, details: String?) {
         let loc = LocalizationManager.shared
-        let listing = runCheckedMaintenanceCommand("/usr/bin/tmutil", ["listlocalsnapshots", "/"])
+        let listing = await commandRunner.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"])
         guard listing.success else {
             return (false, loc.text("无法读取本地快照", "Cannot Read Local Snapshots"), listing.output)
         }
@@ -718,7 +721,11 @@ class MaintenanceService: ObservableObject {
             guard !runWasCancelled && !Task.isCancelled else {
                 return (false, loc.text("快照清理已停止", "Snapshot Cleanup Stopped"), loc.text("已删除 \(deleted) 个快照，其余保留。", "Deleted \(deleted) snapshots; remaining snapshots were kept."))
             }
-            let result = runCheckedMaintenanceCommand("/usr/bin/tmutil", ["deletelocalsnapshots", date])
+            let result = await commandRunner.run(
+                "/usr/bin/tmutil",
+                ["deletelocalsnapshots", date],
+                timeout: 120
+            )
             if result.success { deleted += 1 } else { failures.append(date + ": " + result.output) }
             await Task.yield()
         }

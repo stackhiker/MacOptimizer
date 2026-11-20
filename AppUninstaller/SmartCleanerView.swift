@@ -67,8 +67,9 @@ struct SmartCleanerView: View {
                !service.systemCacheFiles.isEmpty ||
                !service.virusThreats.isEmpty ||
                service.hasAppUpdates ||
-               !service.startupItems.isEmpty //||
-               // ⚠️ 暂时禁用：!service.performanceApps.isEmpty
+               !service.startupItems.isEmpty ||
+               !service.performanceApps.isEmpty ||
+               service.scanProgress >= 1
     }
 
     // 计算扫描到的总大小
@@ -138,19 +139,8 @@ struct SmartCleanerView: View {
                 initialCategory: initialDetailCategory
             )
         }
-        // Alerts & Confirmations ... (Keeping existing logic)
-        .confirmationDialog(
-            loc.text("确认删除", "Confirm Delete"),
-            isPresented: $showDeleteConfirmation
-        ) {
-            Button(loc.text(
-    simplifiedChinese: "开始清理",
-    traditionalChinese: "開始清理",
-    english: "Start Cleaning",
-    japanese: "清掃を開始",
-    korean: "청소 시작",
-    russian: "Начало уборки"
-), role: .destructive) {
+        .sheet(isPresented: $showDeleteConfirmation) {
+            SmartCleanerRunReviewSheet(service: service, loc: loc) {
                 Task {
                     let result = await service.cleanAll()
                     guard !service.cleaningWasStopped else { return }
@@ -163,9 +153,6 @@ struct SmartCleanerView: View {
                     }
                 }
             }
-            Button(loc.L("cancel"), role: .cancel) {}
-        } message: {
-            Text(loc.text("将清理所有选中的垃圾文件，释放空间。", "Clean all selected files to free up space."))
         }
         .alert(loc.text("部分文件未能移至废纸篓", "Some Files Could Not Be Moved to Trash"), isPresented: $showRetryWithAdmin) {
              Button(loc.text("重试移至废纸篓", "Retry Moving to Trash"), role: .destructive) {
@@ -799,7 +786,7 @@ struct SmartCleanerView: View {
             // - Active if cleaning any junk category
             // - Done if systemJunk (primary) is cleaned OR if we moved past junk
             // - Pending if not started
-            let cleanupActive = state == .cleaning && [.systemJunk, .duplicates, .similarPhotos, .largeFiles, .appUpdates].contains(service.cleaningCurrentCategory)
+            let cleanupActive = state == .cleaning && [.systemJunk, .duplicates, .similarPhotos, .largeFiles].contains(service.cleaningCurrentCategory)
             let cleanupDone = state == .finished || (state == .cleaning && service.cleanedCategories.contains(.systemJunk) && !cleanupActive)
             
             itemColumn(
@@ -832,9 +819,9 @@ struct SmartCleanerView: View {
             
             // 3. Speed Group
             let speedActive = state == .cleaning && [.startupItems, .performanceApps].contains(service.cleaningCurrentCategory)
-            let speedDone = state == .finished || (state == .cleaning && service.cleanedCategories.contains(.startupItems))
-            
-            // ⚠️ 暂时禁用 performanceApps：用户反馈智能扫描清理会把应用搞废
+            let speedDone = state == .finished || (state == .cleaning &&
+                (service.cleanedCategories.contains(.startupItems) || service.cleanedCategories.contains(.performanceApps)))
+
             itemColumn(
                 title: loc.text("速度", "Speed"),
                 iconName: "yibiaopan_2026", // Speedometer

@@ -113,11 +113,8 @@ struct SmartCleanerReplicaView: View {
             .animation(.easeOut(duration: 0.16), value: showDetailSheet)
         }
         .onAppear { OperationTrackingBridge.shared.attachSmart(service) }
-        .confirmationDialog(
-            localized("确认运行", "Confirm Run"),
-            isPresented: $showCleanConfirmation
-        ) {
-            Button(localized("运行", "Run"), role: .destructive) {
+        .sheet(isPresented: $showCleanConfirmation) {
+            SmartCleanerRunReviewSheet(service: service, loc: loc) {
                 Task {
                     let result = await service.cleanAll()
                     guard !service.cleaningWasStopped else { return }
@@ -129,9 +126,6 @@ struct SmartCleanerReplicaView: View {
                     }
                 }
             }
-            Button(localized("取消", "Cancel"), role: .cancel) {}
-        } message: {
-            Text(localized("清理选中的垃圾并运行优化任务。", "Clean selected junk and run optimization tasks."))
         }
         .alert(
             localized("检测到正在运行的应用", "Running Apps Detected"),

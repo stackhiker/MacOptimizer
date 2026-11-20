@@ -649,12 +649,19 @@ struct AllCategoriesDetailSheet: View {
                 Image(systemName: service.hasAppUpdates ? "arrow.down.circle.fill" : "checkmark.circle.fill")
                     .font(.system(size: 64))
                     .foregroundColor(service.hasAppUpdates ? .blue : .green)
-                Text(service.hasAppUpdates ? 
-                     (loc.text("点击更新按钮检查更新", "Click update button to check")) :
+                Text(service.hasAppUpdates ?
+                     (loc.text("有新版本可供下载", "A new version is available")) :
                      (loc.text("无需更新", "No updates needed")))
                     .font(.title3)
                     .foregroundColor(.white)
                     .padding(.top)
+                if let url = service.availableUpdateURL {
+                    Button(loc.text("查看发布页", "Open Release Page")) {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .padding(.top, 8)
+                }
                 Spacer()
             }
             .frame(maxWidth: .infinity)

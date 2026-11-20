@@ -1,4 +1,35 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+enum CleanupReportExporter {
+    static func makeReport(
+        cleanedSize: Int64,
+        cleanedCount: Int,
+        failedFiles: [FailedFileInfo],
+        totalAttempted: Int,
+        generatedAt: Date = Date()
+    ) -> String {
+        let formatter = ISO8601DateFormatter()
+        let cleanedSizeText = ByteCountFormatter.string(fromByteCount: cleanedSize, countStyle: .file)
+        var lines = [
+            "MacOptimizer Cleanup Report",
+            "Generated: \(formatter.string(from: generatedAt))",
+            "Attempted: \(totalAttempted)",
+            "Cleaned: \(cleanedCount)",
+            "Moved to Trash: \(cleanedSizeText)",
+            "Failed: \(failedFiles.count)"
+        ]
+        if !failedFiles.isEmpty {
+            lines.append("")
+            lines.append("Items Not Cleaned")
+            for file in failedFiles {
+                lines.append("- \(file.fileName) | \(file.formattedSize) | \(file.filePath) | \(file.errorReason)")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+}
 
 struct CleanupDetailResultsView: View {
     let cleanedSize: Int64
@@ -10,6 +41,7 @@ struct CleanupDetailResultsView: View {
     @ObservedObject private var loc = LocalizationManager.shared
     @State private var expandedFailedFile: UUID?
     @State private var showFailedFilesOnly = false
+    @State private var exportError: String?
     
     var formattedCleanedSize: String {
         ByteCountFormatter.string(fromByteCount: cleanedSize, countStyle: .file)
@@ -49,11 +81,16 @@ struct CleanupDetailResultsView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.white)
                     Spacer()
-                    Button(action: {}) {
+                    Menu {
+                        Button(loc.text("导出清理报告", "Export Cleanup Report")) {
+                            exportReport()
+                        }
+                    } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
                     }
+                    .menuStyle(.borderlessButton)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -210,7 +247,7 @@ struct CleanupDetailResultsView: View {
                             .cornerRadius(8)
                     }
                     
-                    Button(action: {}) {
+                    Button(action: exportReport) {
                         Text(loc.text("导出清理报告", "Export Cleanup Report"))
                             .font(.system(size: 12, weight: .regular))
                             .foregroundColor(.white.opacity(0.6))
@@ -219,6 +256,35 @@ struct CleanupDetailResultsView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 24)
             }
+        }
+        .alert(
+            loc.text("无法导出报告", "Could Not Export Report"),
+            isPresented: Binding(
+                get: { exportError != nil },
+                set: { if !$0 { exportError = nil } }
+            )
+        ) {
+            Button(loc.text("好", "OK"), role: .cancel) { exportError = nil }
+        } message: {
+            Text(exportError ?? "")
+        }
+    }
+
+    private func exportReport() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = "MacOptimizer-Cleanup-Report.txt"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        let report = CleanupReportExporter.makeReport(
+            cleanedSize: cleanedSize,
+            cleanedCount: cleanedCount,
+            failedFiles: failedFiles,
+            totalAttempted: totalAttempted
+        )
+        do {
+            try report.write(to: destination, atomically: true, encoding: .utf8)
+        } catch {
+            exportError = error.localizedDescription
         }
     }
 }

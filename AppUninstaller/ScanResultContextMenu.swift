@@ -2,12 +2,49 @@ import AppKit
 import Quartz
 import SwiftUI
 
+private final class ScanResultIgnoreSnapshot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: Set<String>
+
+    init(paths: Set<String>) {
+        self.paths = paths
+    }
+
+    func contains(_ path: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths.contains(path)
+    }
+
+    func insert(_ path: String) {
+        lock.lock()
+        paths.insert(path)
+        lock.unlock()
+    }
+
+    func remove(_ path: String) {
+        lock.lock()
+        paths.remove(path)
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        paths.removeAll()
+        lock.unlock()
+    }
+}
+
 /// Persistent, exact-path exclusions shared by every file-producing scanner.
 /// An ignored directory does not implicitly hide its descendants: this mirrors
 /// the per-result-row action and avoids silently expanding the user's choice.
 @MainActor
 final class ScanResultIgnoreStore: ObservableObject {
     static let shared = ScanResultIgnoreStore()
+
+    private nonisolated static let snapshot = ScanResultIgnoreSnapshot(
+        paths: Set(UserDefaults.standard.stringArray(forKey: "ScanResultIgnoredPaths") ?? [])
+    )
 
     @Published private(set) var ignoredPaths: Set<String>
 
@@ -27,8 +64,7 @@ final class ScanResultIgnoreStore: ObservableObject {
 
     /// Thread-safe read used by background scanners before publishing results.
     nonisolated static func shouldInclude(_ url: URL) -> Bool {
-        let ignored = Set(UserDefaults.standard.stringArray(forKey: "ScanResultIgnoredPaths") ?? [])
-        return !ignored.contains(normalizedPath(for: url))
+        !snapshot.contains(normalizedPath(for: url))
     }
 
     func isIgnored(_ url: URL) -> Bool {
@@ -36,17 +72,22 @@ final class ScanResultIgnoreStore: ObservableObject {
     }
 
     func ignore(_ url: URL) {
-        ignoredPaths.insert(Self.normalizedPath(for: url))
+        let path = Self.normalizedPath(for: url)
+        ignoredPaths.insert(path)
+        Self.snapshot.insert(path)
         persist()
     }
 
     func restore(_ url: URL) {
-        ignoredPaths.remove(Self.normalizedPath(for: url))
+        let path = Self.normalizedPath(for: url)
+        ignoredPaths.remove(path)
+        Self.snapshot.remove(path)
         persist()
     }
 
     func restoreAll() {
         ignoredPaths.removeAll()
+        Self.snapshot.removeAll()
         persist()
     }
 

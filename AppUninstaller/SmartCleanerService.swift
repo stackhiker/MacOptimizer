@@ -3,6 +3,7 @@ import AppKit
 import SwiftUI
 import CryptoKit
 import Vision
+import ImageIO
 
 // MARK: - 主分类（用于三栏布局）
 enum MainCategory: String, CaseIterable, Identifiable {
@@ -388,6 +389,17 @@ struct DuplicateGroup: Identifiable {
     let id = UUID()
     let hash: String
     var files: [CleanerFileItem]
+
+    /// Duplicate and similarity matches are recommendations, never cleanup
+    /// decisions. Every discovered group starts deselected for manual review.
+    init(hash: String, files: [CleanerFileItem]) {
+        self.hash = hash
+        self.files = files.map { file in
+            var reviewItem = file
+            reviewItem.isSelected = false
+            return reviewItem
+        }
+    }
     
     var totalSize: Int64 {
         files.reduce(0) { $0 + $1.size }
@@ -437,6 +449,20 @@ private enum SmartScanSession {
 private struct SmartJunkFileSnapshot: Sendable {
     let id: UUID
     let path: String
+}
+
+private struct SmartPhotoCandidate: Sendable {
+    let url: URL
+    let size: Int64
+}
+
+/// Vision observations are immutable after creation. The wrapper is only
+/// transferred from a worker task back to the owning scan task.
+private struct SmartPhotoFeature: @unchecked Sendable {
+    let url: URL
+    let size: Int64
+    let aspectBucket: Int
+    let fingerprint: VNFeaturePrintObservation
 }
 
 // MARK: - 智能清理服务
@@ -514,6 +540,7 @@ class SmartCleanerService: ObservableObject {
     @Published var startupItems: [LaunchItem] = []
     @Published var performanceApps: [PerformanceAppItem] = []
     @Published var hasAppUpdates: Bool = false
+    var availableUpdateURL: URL? { hasAppUpdates ? updateChecker.downloadURL : nil }
     
     // 统计数据 (用于结果页)
     /// Logical bytes processed, not physical disk space reclaimed.
@@ -1706,28 +1733,8 @@ class SmartCleanerService: ObservableObject {
         // WebKit and HTTPStorages contain cookies and persistent website data.
         // Never treat their roots as automatically disposable cache.
 
-        // 9. 扫描 ~/Library/Logs 作为用户缓存的一部分
-        let logsURL = home.appendingPathComponent("Library/Logs")
-        if let logs = try? fileManager.contentsOfDirectory(at: logsURL, includingPropertiesForKeys: nil) {
-            for logURL in logs {
-                let size = calculateSize(at: logURL)
-                if size > 50 * 1024 {
-                    let fileItem = CleanerFileItem(
-                        url: logURL,
-                        name: "\(logURL.lastPathComponent) 日志",
-                        size: size,
-                        groupId: "userCache"
-                    )
-                    
-                    // 尝试将日志归类到应用
-                    let logName = logURL.lastPathComponent
-                    // 移除可能的后缀如 .log, -helper 等尝试匹配
-                    let possibleAppId = logName.replacingOccurrences(of: ".log", with: "")
-                    addItem(fileItem, possibleAppId)
-                }
-            }
-        }
-        
+        // Logs are scanned once by scanUserLogs(); avoid repeating the same
+        // directory walk and reporting log files as both cache and logs.
         // Trash is managed by its dedicated module.
         
         // 11. 开发者工具缓存 (IDEA, VSCode, Cursor, Navicat 等)
@@ -2190,70 +2197,44 @@ class SmartCleanerService: ObservableObject {
         
         // 2. 筛选出同大小的文件组（潜在重复）
         let potentialDuplicates = sizeGroups.filter { $0.value.count > 1 }
-        let filesToHash = potentialDuplicates.flatMap { $0.value }
+        let filesToProbe = potentialDuplicates.flatMap { $0.value }
         
         await MainActor.run {
-            setProgress(0.3)
-            currentScanPath = "正在计算文件哈希..."
+            setProgress(0.25)
+            currentScanPath = "正在快速筛选重复候选..."
         }
-        
-        // 3. 并行计算 MD5 哈希
+
+        // 3. Read only the head and tail first. Most equal-size files differ
+        // here, avoiding a second full-disk read for nonduplicates.
+        let quickResults = await hashDuplicateCandidates(
+            filesToProbe,
+            fullFile: false,
+            progressRange: (0.25, 0.48)
+        )
+        var quickGroups: [String: [URL]] = [:]
+        for (fingerprint, url) in quickResults { quickGroups[fingerprint, default: []].append(url) }
+        let filesToHash = quickGroups.values.filter { $0.count > 1 }.flatMap { $0 }
+
+        await MainActor.run { currentScanPath = "正在验证重复文件..." }
+
+        // 4. A complete SHA-256 digest remains the source of truth.
+        let hashResults = await hashDuplicateCandidates(
+            filesToHash,
+            fullFile: true,
+            progressRange: (0.48, 1.0)
+        )
         var hashGroups: [String: [CleanerFileItem]] = [:]
-        let hashResultsCollector = ScanResultCollector<(String, CleanerFileItem)>()
-        
-        let chunkSize = max(10, filesToHash.count / 8) // 分成最多 8 个任务
-        let chunks = stride(from: 0, to: filesToHash.count, by: chunkSize).map {
-            Array(filesToHash[$0..<min($0 + chunkSize, filesToHash.count)])
+        for (hash, url) in hashResults {
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { continue }
+            hashGroups[hash, default: []].append(CleanerFileItem(
+                url: url,
+                name: url.lastPathComponent,
+                size: Int64(size),
+                groupId: hash
+            ))
         }
         
-        let progressTracker = ScanProgressTracker()
-        await progressTracker.setTotalTasks(chunks.count)
-        
-        await withTaskGroup(of: [(String, CleanerFileItem)].self) { group in
-            for chunk in chunks {
-                group.addTask {
-                    var results: [(String, CleanerFileItem)] = []
-                    
-                    for url in chunk {
-                        if self.shouldStopScanning || Task.isCancelled { break }
-                        if let hash = self.md5Hash(of: url),
-                           let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                            let item = CleanerFileItem(
-                                url: url,
-                                name: url.lastPathComponent,
-                                size: Int64(size),
-                                groupId: hash
-                            )
-                            results.append((hash, item))
-                        }
-                    }
-                    
-                    return results
-                }
-            }
-            
-            // 收集哈希结果
-            for await chunkResults in group {
-                await hashResultsCollector.appendContents(of: chunkResults)
-                await progressTracker.completeTask()
-                
-                let progress = await progressTracker.getProgress()
-                await MainActor.run {
-                    self.setProgress(0.3 + progress * 0.7)
-                }
-            }
-        }
-        
-        // 构建哈希分组
-        let allHashResults = await hashResultsCollector.getResults()
-        for (hash, item) in allHashResults {
-            if hashGroups[hash] == nil {
-                hashGroups[hash] = []
-            }
-            hashGroups[hash]?.append(item)
-        }
-        
-        // 4. 筛选真正的重复组
+        // 5. 筛选真正的重复组
         let groups = hashGroups.compactMap { (hash, files) -> DuplicateGroup? in
             guard files.count > 1 else { return nil }
             return DuplicateGroup(hash: hash, files: files)
@@ -2265,6 +2246,69 @@ class SmartCleanerService: ObservableObject {
             currentScanPath = ""
         }
     }
+
+    /// Bounded concurrency is friendlier to a single local disk than creating
+    /// one hashing task per file. UI progress is published in batches.
+    private func hashDuplicateCandidates(
+        _ urls: [URL],
+        fullFile: Bool,
+        progressRange: (Double, Double)
+    ) async -> [(String, URL)] {
+        guard !urls.isEmpty else {
+            await MainActor.run { setProgress(progressRange.1) }
+            return []
+        }
+
+        let concurrency = min(4, urls.count)
+        var nextIndex = 0
+        var completed = 0
+        var results: [(String, URL)] = []
+        results.reserveCapacity(urls.count)
+
+        await withTaskGroup(of: (URL, String?).self) { group in
+            for _ in 0..<concurrency {
+                let url = urls[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let digest = fullFile
+                        ? FileHashing.sha256(at: url) { self.shouldStopScanning || Task.isCancelled }
+                        : FileHashing.quickFingerprint(at: url) { self.shouldStopScanning || Task.isCancelled }
+                    return (url, digest)
+                }
+            }
+
+            while let (url, digest) = await group.next() {
+                if shouldStopScanning || Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                completed += 1
+                if let digest { results.append((digest, url)) }
+
+                if completed == urls.count || completed.isMultiple(of: 8) {
+                    let fraction = Double(completed) / Double(urls.count)
+                    let progress = progressRange.0 + fraction * (progressRange.1 - progressRange.0)
+                    await MainActor.run {
+                        setProgress(progress)
+                        currentScanPath = url.path
+                    }
+                }
+
+                if nextIndex < urls.count {
+                    let nextURL = urls[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let digest = fullFile
+                            ? FileHashing.sha256(at: nextURL) { self.shouldStopScanning || Task.isCancelled }
+                            : FileHashing.quickFingerprint(at: nextURL) { self.shouldStopScanning || Task.isCancelled }
+                        return (nextURL, digest)
+                    }
+                }
+            }
+        }
+
+        return results
+    }
     
     /// 并行收集目录中的文件及其大小
     private func collectFilesBySize(in directory: URL) async -> [(Int64, URL)] {
@@ -2272,8 +2316,8 @@ class SmartCleanerService: ObservableObject {
         
         guard let enumerator = fileManager.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles]
+            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else { return results }
         
         var lastUpdate = Date.distantPast
@@ -2283,9 +2327,12 @@ class SmartCleanerService: ObservableObject {
                 await MainActor.run { self.currentScanPath = fileURL.path }
                 lastUpdate = Date()
             }
-            guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]),
+            guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isSymbolicLink != true,
+                  values.isRegularFile == true,
                   let isDir = values.isDirectory, !isDir,
-                  let size = values.fileSize, size > 1024 else { continue }
+                  let size = values.fileSize, size > 1024,
+                  ScanResultIgnoreStore.shouldInclude(fileURL) else { continue }
             
             results.append((Int64(size), fileURL))
         }
@@ -2307,39 +2354,8 @@ class SmartCleanerService: ObservableObject {
         }
         
         let picturesDir = fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Pictures")
-        var photos: [(url: URL, fingerprint: VNFeaturePrintObservation)] = []
-        var processedCount = 0
-        var totalCount = 0
-        
-        // 收集所有图片
-        if let enumerator = fileManager.enumerator(at: picturesDir, includingPropertiesForKeys: [.fileSizeKey]) {
-            while let fileURL = enumerator.nextObject() as? URL {
-                if shouldStopScanning || Task.isCancelled { break }
-                let ext = fileURL.pathExtension.lowercased()
-                if ["jpg", "jpeg", "png", "heic", "heif", "tiff"].contains(ext) {
-                    totalCount += 1
-                }
-            }
-        }
-        
-        // 计算图片特征
-        if let enumerator = fileManager.enumerator(at: picturesDir, includingPropertiesForKeys: [.fileSizeKey]) {
-            while let fileURL = enumerator.nextObject() as? URL {
-                if shouldStopScanning || Task.isCancelled { break }
-                let ext = fileURL.pathExtension.lowercased()
-                guard ["jpg", "jpeg", "png", "heic", "heif", "tiff"].contains(ext) else { continue }
-                
-                processedCount += 1
-                await MainActor.run { [processedCount, totalCount] in
-                    setProgress(Double(processedCount) / Double(max(totalCount, 1)))
-                    currentScanPath = fileURL.path
-                }
-                
-                if let fingerprint = await extractImageFingerprint(from: fileURL) {
-                    photos.append((url: fileURL, fingerprint: fingerprint))
-                }
-            }
-        }
+        let candidates = await collectPhotoCandidates(in: picturesDir)
+        let photos = await buildPhotoFeatures(candidates)
         
         // 比较相似度
         var similarGroups: [String: [CleanerFileItem]] = [:]
@@ -2348,19 +2364,29 @@ class SmartCleanerService: ObservableObject {
         for i in 0..<photos.count {
             if shouldStopScanning || Task.isCancelled { break }
             guard !matched.contains(photos[i].url) else { continue }
+
+            if i.isMultiple(of: 16) || i == photos.count - 1 {
+                let progress = 0.72 + (Double(i + 1) / Double(max(photos.count, 1))) * 0.28
+                await MainActor.run {
+                    setProgress(progress)
+                    currentScanPath = photos[i].url.path
+                }
+            }
             
             var groupFiles: [CleanerFileItem] = []
-            let size1 = (try? photos[i].url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             groupFiles.append(CleanerFileItem(
                 url: photos[i].url,
                 name: photos[i].url.lastPathComponent,
-                size: Int64(size1),
+                size: photos[i].size,
                 groupId: photos[i].url.path
             ))
             
             for j in (i+1)..<photos.count {
                 if shouldStopScanning || Task.isCancelled { break }
                 guard !matched.contains(photos[j].url) else { continue }
+                // Photos with materially different aspect ratios cannot be
+                // visual duplicates. This removes most O(n²) comparisons.
+                guard abs(photos[i].aspectBucket - photos[j].aspectBucket) <= 2 else { continue }
                 
                 var distance: Float = 0
                 try? photos[i].fingerprint.computeDistance(&distance, to: photos[j].fingerprint)
@@ -2368,11 +2394,10 @@ class SmartCleanerService: ObservableObject {
                 // 距离越小越相似，阈值 0.5 表示约 50% 相似
                 if distance < 0.4 {
                     matched.insert(photos[j].url)
-                    let size2 = (try? photos[j].url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                     groupFiles.append(CleanerFileItem(
                         url: photos[j].url,
                         name: photos[j].url.lastPathComponent,
-                        size: Int64(size2),
+                        size: photos[j].size,
                         groupId: photos[i].url.path
                     ))
                 }
@@ -2393,6 +2418,80 @@ class SmartCleanerService: ObservableObject {
             setProgress(1.0)
             currentScanPath = ""
         }
+    }
+
+    private func collectPhotoCandidates(in directory: URL) async -> [SmartPhotoCandidate] {
+        let extensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tiff"]
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard let enumerator = fileManager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return [] }
+
+        var candidates: [SmartPhotoCandidate] = []
+        var lastUpdate = Date.distantPast
+        while let url = enumerator.nextObject() as? URL {
+            if shouldStopScanning || Task.isCancelled { break }
+            guard extensions.contains(url.pathExtension.lowercased()),
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true,
+                  ScanResultIgnoreStore.shouldInclude(url) else { continue }
+            candidates.append(SmartPhotoCandidate(url: url, size: Int64(values.fileSize ?? 0)))
+            if Date().timeIntervalSince(lastUpdate) >= 0.1 {
+                await MainActor.run { currentScanPath = url.path }
+                lastUpdate = Date()
+            }
+        }
+        return candidates
+    }
+
+    private func buildPhotoFeatures(_ candidates: [SmartPhotoCandidate]) async -> [SmartPhotoFeature] {
+        guard !candidates.isEmpty else {
+            await MainActor.run { setProgress(0.72) }
+            return []
+        }
+
+        let concurrency = min(4, candidates.count)
+        var nextIndex = 0
+        var completed = 0
+        var features: [SmartPhotoFeature] = []
+        features.reserveCapacity(candidates.count)
+
+        await withTaskGroup(of: SmartPhotoFeature?.self) { group in
+            for _ in 0..<concurrency {
+                let candidate = candidates[nextIndex]
+                nextIndex += 1
+                group.addTask { Self.extractImageFingerprint(from: candidate) }
+            }
+
+            while let feature = await group.next() {
+                if shouldStopScanning || Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                completed += 1
+                if let feature { features.append(feature) }
+
+                if completed == candidates.count || completed.isMultiple(of: 8) {
+                    let progress = Double(completed) / Double(candidates.count) * 0.72
+                    let path = feature?.url.path ?? candidates[min(completed - 1, candidates.count - 1)].url.path
+                    await MainActor.run {
+                        setProgress(progress)
+                        currentScanPath = path
+                    }
+                }
+
+                if nextIndex < candidates.count {
+                    let candidate = candidates[nextIndex]
+                    nextIndex += 1
+                    group.addTask { Self.extractImageFingerprint(from: candidate) }
+                }
+            }
+        }
+
+        return features.sorted { $0.url.path < $1.url.path }
     }
     
     // MARK: - 扫描多语言文件 - 多线程优化版
@@ -2569,20 +2668,32 @@ class SmartCleanerService: ObservableObject {
         
         guard let enumerator = fileManager.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles]
+            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else { return items }
         
         while let fileURL = enumerator.nextObject() as? URL {
             if shouldStopScanning || Task.isCancelled { break }
             await self.publishScanPath(fileURL.path)
-            // 跳过 Library 等系统目录
-            if fileURL.path.contains("/Library/") || fileURL.path.contains("/.git/") {
+
+            guard let values = try? fileURL.resourceValues(
+                forKeys: [.fileSizeKey, .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey]
+            ) else { continue }
+
+            if values.isDirectory == true {
+                if LargeFileTraversalPolicy.shouldPrune(
+                    fileURL,
+                    isDirectory: true,
+                    isPackage: values.isPackage ?? false,
+                    isSymbolicLink: values.isSymbolicLink ?? false
+                ) {
+                    enumerator.skipDescendants()
+                }
                 continue
             }
-            
-            guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]),
-                  let isDir = values.isDirectory, !isDir,
+
+            guard values.isRegularFile == true,
+                  values.isSymbolicLink != true,
                   let size = values.fileSize, Int64(size) >= minSize else { continue }
             
             // ⚠️ 安全改进：大文件默认不勾选，需要用户手动确认才清理
@@ -2649,10 +2760,6 @@ class SmartCleanerService: ObservableObject {
         let finalApps = highMemApps
         await MainActor.run {
             self.performanceApps = finalApps
-            // 默认选中所有
-            for i in performanceApps.indices {
-                performanceApps[i].isSelected = true
-            }
             currentScanPath = ""
         }
     }
@@ -2663,8 +2770,8 @@ class SmartCleanerService: ObservableObject {
         guard !isCleaning && !isScanning else { return (0, 0, 0) }
         let candidates: [CleanerFileItem]
         switch category {
-        case .duplicates: candidates = duplicateGroups.flatMap { Array($0.files.dropFirst()) }
-        case .similarPhotos: candidates = similarPhotoGroups.flatMap { Array($0.files.dropFirst()) }
+        case .duplicates: candidates = Self.selectedGroupedCleanupFiles(duplicateGroups)
+        case .similarPhotos: candidates = Self.selectedGroupedCleanupFiles(similarPhotoGroups)
         case .largeFiles: candidates = largeFiles
         default: return (0, 0, 0)
         }
@@ -2694,20 +2801,37 @@ class SmartCleanerService: ObservableObject {
 
     // MARK: - 辅助方法
     
-    private func md5Hash(of url: URL) -> String? {
-        FileHashing.md5(at: url) { self.shouldStopScanning || Task.isCancelled }
-    }
-    
-    private func extractImageFingerprint(from url: URL) async -> VNFeaturePrintObservation? {
-        guard let image = NSImage(contentsOf: url),
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        
+    private static func extractImageFingerprint(from candidate: SmartPhotoCandidate) -> SmartPhotoFeature? {
+        guard let source = CGImageSourceCreateWithURL(candidate.url as CFURL, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary) else { return nil }
+
+        // Vision does not need the original multi-megapixel bitmap. A bounded
+        // thumbnail avoids large transient allocations while preserving the
+        // visual features used for similarity comparison.
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceThumbnailMaxPixelSize: 512
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              cgImage.width > 0, cgImage.height > 0 else { return nil }
+
         let request = VNGenerateImageFeaturePrintRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        
         do {
             try handler.perform([request])
-            return request.results?.first as? VNFeaturePrintObservation
+            guard let fingerprint = request.results?.first as? VNFeaturePrintObservation else { return nil }
+            let longEdge = max(cgImage.width, cgImage.height)
+            let shortEdge = max(1, min(cgImage.width, cgImage.height))
+            let aspectBucket = Int((Double(longEdge) / Double(shortEdge) * 20).rounded())
+            return SmartPhotoFeature(
+                url: candidate.url,
+                size: candidate.size,
+                aspectBucket: aspectBucket,
+                fingerprint: fingerprint
+            )
         } catch {
             return nil
         }
@@ -2721,36 +2845,56 @@ class SmartCleanerService: ObservableObject {
     }
 
     // MARK: - 统计
+
+    /// Returns the files that a grouped duplicate cleanup will actually
+    /// process. An explicit partial selection is respected, while selecting
+    /// every item still retains the first copy as a final safety boundary.
+    private static func selectedGroupedCleanupFiles(_ groups: [DuplicateGroup]) -> [CleanerFileItem] {
+        groups.flatMap { group in
+            let selected = group.files.filter(\.isSelected)
+            guard selected.count == group.files.count else { return selected }
+            return Array(selected.dropFirst())
+        }
+    }
+
+    private static func selectedRootCount(_ files: [CleanerFileItem]) -> Int {
+        CleanupFileSystem.uniqueRootPaths(Array(files.lazy.filter(\.isSelected).map(\.canonicalPath))).count
+    }
     
+    @MainActor
     func selectedCount(for category: CleanerCategory) -> Int {
         switch category {
         case .duplicates:
-            return duplicateGroups.flatMap { $0.files }.filter { $0.isSelected }.count
+            return Self.selectedGroupedCleanupFiles(duplicateGroups).count
         case .similarPhotos:
-            return similarPhotoGroups.flatMap { $0.files }.filter { $0.isSelected }.count
+            return Self.selectedGroupedCleanupFiles(similarPhotoGroups).count
         case .localizations:
             return localizationFiles.filter { $0.isSelected }.count
         case .largeFiles:
             return largeFiles.filter { $0.isSelected }.count
-        case .systemJunk, .systemCache, .oldUpdates, .userCache, .trash, .systemLogs, .userLogs:
-            return countFor(category: category)
+        case .systemJunk:
+            return Self.selectedRootCount(allJunkFiles)
+        case .systemCache, .oldUpdates, .userCache, .trash, .systemLogs, .userLogs:
+            return Self.selectedRootCount(filesFor(category: category))
         case .virus:
-            return virusThreats.count
+            return virusThreats.filter { $0.isSelected }.count
         case .appUpdates:
-            return hasAppUpdates ? 1 : 0
+            // Updates are informational scan results, not an implicit action.
+            return 0
         case .startupItems:
-            return startupItems.count
+            return startupItems.filter { $0.isSelected && $0.isEnabled }.count
         case .performanceApps:
             return performanceApps.filter { $0.isSelected }.count
         }
     }
     
+    @MainActor
     func selectedSize(for category: CleanerCategory) -> Int64 {
         switch category {
         case .duplicates:
-            return duplicateGroups.flatMap { $0.files }.filter { $0.isSelected }.reduce(0) { $0 + $1.size }
+            return Self.selectedGroupedCleanupFiles(duplicateGroups).reduce(0) { $0 + $1.size }
         case .similarPhotos:
-            return similarPhotoGroups.flatMap { $0.files }.filter { $0.isSelected }.reduce(0) { $0 + $1.size }
+            return Self.selectedGroupedCleanupFiles(similarPhotoGroups).reduce(0) { $0 + $1.size }
         case .localizations:
             return localizationFiles.filter { $0.isSelected }.reduce(0) { $0 + $1.size }
         case .largeFiles:
@@ -2965,8 +3109,8 @@ class SmartCleanerService: ObservableObject {
         let junk = allJunkFiles + trashFiles
         let batches: [(CleanerCategory, [CleanerFileItem], Bool)] = [
             (.systemJunk, junk, false),
-            (.duplicates, duplicateGroups.flatMap { Array($0.files.dropFirst()) }, false),
-            (.similarPhotos, similarPhotoGroups.flatMap { Array($0.files.dropFirst()) }, false),
+            (.duplicates, Self.selectedGroupedCleanupFiles(duplicateGroups), false),
+            (.similarPhotos, Self.selectedGroupedCleanupFiles(similarPhotoGroups), false),
             (.largeFiles, largeFiles, true)
         ]
         let selectedCandidates = batches.flatMap { $0.1 }.filter(\.isSelected)
@@ -3004,13 +3148,13 @@ class SmartCleanerService: ObservableObject {
         }
         removeCleanedFiles(completed)
 
-        if !cleaningWasStopped && !Task.isCancelled && !virusThreats.isEmpty {
+        let selectedThreats = virusThreats.filter(\.isSelected)
+        if !cleaningWasStopped && !Task.isCancelled && !selectedThreats.isEmpty {
             cleaningCurrentCategory = .virus
-            let selected = virusThreats.filter(\.isSelected)
             malwareScanner.threats = virusThreats
             let result = await malwareScanner.removeThreats(shouldCancel: { self.isCleaningCancelled() || Task.isCancelled })
             let remaining = Set(malwareScanner.threats.map(\.path))
-            let removedSize = selected.filter { !remaining.contains($0.path) }.reduce(Int64(0)) { $0 + $1.size }
+            let removedSize = selectedThreats.filter { !remaining.contains($0.path) }.reduce(Int64(0)) { $0 + $1.size }
             success += result.success
             failed += result.failed
             size += removedSize
@@ -3019,18 +3163,40 @@ class SmartCleanerService: ObservableObject {
             totalCleanedSize = size
             cleanedCategories.insert(.virus)
         }
-        for item in startupItems where item.isSelected && item.isEnabled {
-            guard !cleaningWasStopped && !Task.isCancelled else { break }
+        let selectedStartupItems = startupItems.filter { $0.isSelected && $0.isEnabled }
+        if !selectedStartupItems.isEmpty {
             cleaningCurrentCategory = .startupItems
-            if await systemOptimizer.toggleAgent(item) {
-                success += 1
-                totalOptimizedItems += 1
-            } else {
-                failed += 1
+            for item in selectedStartupItems {
+                guard !cleaningWasStopped && !Task.isCancelled else { break }
+                if await systemOptimizer.toggleAgent(item) {
+                    success += 1
+                    totalOptimizedItems += 1
+                } else {
+                    failed += 1
+                }
+                await Task.yield()
             }
+            if !cleaningWasStopped && !Task.isCancelled { cleanedCategories.insert(.startupItems) }
         }
-        if !cleaningWasStopped && !Task.isCancelled && hasAppUpdates, let url = updateChecker.downloadURL {
-            NSWorkspace.shared.open(url)
+
+        let selectedPerformanceApps = performanceApps.filter(\.isSelected)
+        if !selectedPerformanceApps.isEmpty {
+            cleaningCurrentCategory = .performanceApps
+            for item in selectedPerformanceApps {
+                guard !cleaningWasStopped && !Task.isCancelled else { break }
+                guard let runningApp = item.runningApp else {
+                    failed += 1
+                    continue
+                }
+                if runningApp.isTerminated || runningApp.terminate() {
+                    success += 1
+                    totalOptimizedItems += 1
+                } else {
+                    failed += 1
+                }
+                await Task.yield()
+            }
+            if !cleaningWasStopped && !Task.isCancelled { cleanedCategories.insert(.performanceApps) }
         }
         if Task.isCancelled { cleaningWasStopped = true }
         lastFailedCleanupFiles = failedFiles
@@ -3346,7 +3512,9 @@ class PerformanceAppItem: Identifiable, ObservableObject {
     let name: String
     let icon: NSImage
     let memoryUsage: Int64
-    @Published var isSelected: Bool = true
+    /// Quitting an application can discard unsaved work, so high-memory
+    /// recommendations always require an explicit selection.
+    @Published var isSelected: Bool = false
     
     // Legacy support wrapper
     struct LegacyAppWrapper {

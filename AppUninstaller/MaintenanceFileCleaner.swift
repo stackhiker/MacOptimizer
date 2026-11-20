@@ -1,11 +1,36 @@
 import Foundation
 import Darwin
 
+/// Thread-safe cancellation shared by the UI owner and detached filesystem work.
+/// Reset only when a new, exclusively-owned maintenance run begins.
+final class MaintenanceCancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func reset() {
+        lock.lock()
+        cancelled = false
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 /// Maintenance only considers aged regular cache files or diagnostic reports.
 /// Moving to Trash is reversible; these bytes are never reported as freed disk space.
-struct MaintenanceFileCleaner {
-    enum Kind { case cache, diagnosticReports }
-    struct Result {
+struct MaintenanceFileCleaner: @unchecked Sendable {
+    enum Kind: Sendable { case cache, diagnosticReports }
+    struct Result: Sendable {
         var movedCount = 0
         var movedBytes: Int64 = 0
         var failures: [String] = []
@@ -85,5 +110,33 @@ struct MaintenanceFileCleaner {
             }
         }
         return result
+    }
+
+    /// Filesystem enumeration and Trash I/O must not occupy the main actor.
+    /// The explicit token also lets a UI stop action cancel work even when the
+    /// owning Swift task itself remains alive to publish a final result.
+    static func cleanOffMain(
+        root: URL,
+        kind: Kind,
+        runningOwnerBundleIDs: Set<String>,
+        cancellation: MaintenanceCancellationToken,
+        cleaner: MaintenanceFileCleaner? = nil
+    ) async -> Result {
+        let worker = Task.detached(priority: .utility) {
+            let workerCleaner = cleaner ?? MaintenanceFileCleaner(
+                isOwnerRunning: { runningOwnerBundleIDs.contains($0) }
+            )
+            return workerCleaner.clean(
+                root: root,
+                kind: kind,
+                isCancelled: { cancellation.isCancelled || Task.isCancelled }
+            )
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            cancellation.cancel()
+            worker.cancel()
+        }
     }
 }

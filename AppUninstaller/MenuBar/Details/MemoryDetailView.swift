@@ -94,7 +94,8 @@ struct MemoryDetailView: View {
                             title: loc.text("压力", "Pressure"),
                             value: systemMonitor.memoryPressureLevel.title(loc),
                             desc: systemMonitor.memoryPressureLevel.isElevated ? loc.text("可退出不需要的应用以减轻内存压力。", "Quit applications you no longer need to reduce pressure.") : loc.text("macOS 会按需管理内存和文件缓存。", "macOS manages memory and file caches as needed."),
-                            linkText: loc.text("了解更多", "Learn More")
+                            linkText: loc.text("了解更多", "Learn More"),
+                            helpURL: URL(string: "https://support.apple.com/guide/activity-monitor/view-memory-usage-actmntr1004/mac")!
                         )
                         
                         // Swap Card
@@ -102,7 +103,8 @@ struct MemoryDetailView: View {
                             title: loc.text("交换文件", "Swap Used"),
                             value: systemMonitor.memorySwapUsed, // e.g. "2.4 GB"
                             desc: loc.text("驱动器上的空间可以帮助优化 Mac 的内存性能。", "Drive space can help optimize your Mac's memory performance."),
-                            linkText: loc.text("了解更多", "Learn More")
+                            linkText: loc.text("了解更多", "Learn More"),
+                            helpURL: URL(string: "https://support.apple.com/guide/activity-monitor/view-memory-usage-actmntr1004/mac")!
                         )
                     }
                     .padding(.horizontal, 16)
@@ -191,6 +193,7 @@ struct MemoryInfoCard: View {
     let value: String
     let desc: String
     let linkText: String
+    let helpURL: URL
     
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -213,7 +216,7 @@ struct MemoryInfoCard: View {
             
             HStack {
                 Spacer()
-                Button(action: {}) {
+                Link(destination: helpURL) {
                     HStack(spacing: 2) {
                         Text(linkText)
                         Image(systemName: "arrow.up.right")

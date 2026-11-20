@@ -250,14 +250,8 @@ struct ConsoleDashboardView: View {
         }
         .onAppear {
             systemService.startMonitoring(client: monitorClientID)
-            // 确保 junk size 是最新的
-            if !scanManager.isAnyScanning && scanManager.totalCleanableSize == 0 {
-                Task {
-                    // 可选：静默启动垃圾扫描
-                     scanManager.startJunkScanIfNeeded()
-                     scanManager.startSmartCleanScanIfNeeded()
-                }
-            }
+            // Keep dashboard entry cheap. A full scan walks the same user
+            // directories several times and must only start from a Scan action.
         }
         .onDisappear {
             systemService.stopMonitoring(client: monitorClientID)

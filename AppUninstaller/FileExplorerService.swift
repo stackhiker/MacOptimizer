@@ -60,15 +60,17 @@ class FileExplorerService: ObservableObject {
     @Published var navigationHistory: [URL] = []
     @Published var historyIndex = -1
     @Published var showHiddenFiles = false
-    @Published var shellOutput: String = ""
-    @Published var isRunningCommand = false
     
     private let fileManager = FileManager.default
+    private let moveToTrash: (URL) throws -> Void
     
     // 快捷访问位置
     let quickAccessItems: [QuickAccessItem]
     
-    init() {
+    init(moveToTrash: @escaping (URL) throws -> Void = {
+        try DeletionLogService.shared.trashItem(at: $0, category: "FileExplorer")
+    }) {
+        self.moveToTrash = moveToTrash
         let home = FileManager.default.homeDirectoryForCurrentUser
         currentPath = home
         
@@ -181,12 +183,8 @@ class FileExplorerService: ObservableObject {
         refresh()
     }
     
-    func deleteItem(_ item: ExplorerFileItem, moveToTrash: Bool = true) throws {
-        if moveToTrash {
-            try fileManager.trashItem(at: item.url, resultingItemURL: nil)
-        } else {
-            try fileManager.removeItem(at: item.url)
-        }
+    func deleteItem(_ item: ExplorerFileItem) throws {
+        try moveToTrash(item.url)
         refresh()
     }
     
@@ -213,60 +211,6 @@ class FileExplorerService: ObservableObject {
     
     func revealInFinder(_ item: ExplorerFileItem) {
         NSWorkspace.shared.selectFile(item.url.path, inFileViewerRootedAtPath: item.url.deletingLastPathComponent().path)
-    }
-    
-    // MARK: - Shell Commands
-    
-    func runShellCommand(_ command: String) {
-        guard !command.isEmpty else { return }
-        
-        isRunningCommand = true
-        shellOutput += "\n$ \(command)\n"
-        
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            process.arguments = ["-c", command]
-            process.currentDirectoryURL = self.currentPath
-            
-            let pipe = Pipe()
-            let errorPipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = errorPipe
-            
-            do {
-                try process.run()
-                process.waitUntilExit()
-                
-                let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
-                let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-                
-                let output = String(data: outputData, encoding: .utf8) ?? ""
-                let errorOutput = String(data: errorData, encoding: .utf8) ?? ""
-                
-                DispatchQueue.main.async {
-                    if !output.isEmpty {
-                        self.shellOutput += output
-                    }
-                    if !errorOutput.isEmpty {
-                        self.shellOutput += "[错误] \(errorOutput)"
-                    }
-                    self.isRunningCommand = false
-                    self.refresh()
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.shellOutput += "[执行失败] \(error.localizedDescription)\n"
-                    self.isRunningCommand = false
-                }
-            }
-        }
-    }
-    
-    func clearShellOutput() {
-        shellOutput = ""
     }
     
     // MARK: - Utilities

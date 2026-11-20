@@ -22,6 +22,7 @@ struct DeepCleanView: View {
     @State private var cleanResult: DeepCleanResult?
     @State private var showingFailures = false
     @State private var cleanupTask: Task<Void, Never>?
+    @State private var showingScanOptions = false
     
     var body: some View {
         ZStack {
@@ -73,6 +74,9 @@ struct DeepCleanView: View {
         }
         .sheet(isPresented: $showingFailures) {
             failureDetails
+        }
+        .sheet(isPresented: $showingScanOptions) {
+            DeepCleanScanOptionsSheet(scanner: scanner, isPresented: $showingScanOptions)
         }
         .confirmationDialog(loc.text("将选中项目移入废纸篓？", "Move selected items to Trash?"), isPresented: $showCleanConfirmation) {
             Button(loc.text(
@@ -374,7 +378,9 @@ struct DeepCleanView: View {
                 }
                 
                 // Configure Button (Cyan)
-                Button(action: {}) {
+                Button {
+                    showingScanOptions = true
+                } label: {
                     Text(loc.text(
     simplifiedChinese: "配置扫描选项...",
     traditionalChinese: "配置掃描選項...",
@@ -1550,5 +1556,55 @@ struct DeepCleanResultRow: View {
         .background(Color.white.opacity(0.05))
         .cornerRadius(12)
         .frame(width: 400)
+    }
+}
+
+private struct DeepCleanScanOptionsSheet: View {
+    @ObservedObject var scanner: DeepCleanScanner
+    @Binding var isPresented: Bool
+    @ObservedObject private var loc = LocalizationManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(loc.text("扫描选项", "Scan Options"))
+                .font(.title2.bold())
+            Text(loc.text(
+                "选择本次深度扫描包含的类别。为避免空扫描，至少保留一项。",
+                "Choose categories for the next deep scan. At least one category must remain enabled."
+            ))
+            .foregroundColor(.secondary)
+
+            VStack(spacing: 8) {
+                ForEach(DeepCleanCategory.allCases, id: \.self) { category in
+                    Toggle(
+                        isOn: Binding(
+                            get: { scanner.enabledCategories.contains(category) },
+                            set: { scanner.setCategory(category, enabled: $0) }
+                        )
+                    ) {
+                        Label(category.localizedName, systemImage: category.icon)
+                    }
+                    .toggleStyle(.switch)
+                    .disabled(
+                        scanner.enabledCategories.count == 1 &&
+                        scanner.enabledCategories.contains(category)
+                    )
+                    .accessibilityLabel(category.localizedName)
+                }
+            }
+
+            HStack {
+                Button(loc.text("全部启用", "Enable All")) {
+                    for category in DeepCleanCategory.allCases {
+                        scanner.setCategory(category, enabled: true)
+                    }
+                }
+                Spacer()
+                Button(loc.text("完成", "Done")) { isPresented = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 430)
     }
 }

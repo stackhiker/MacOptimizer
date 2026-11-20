@@ -109,7 +109,8 @@ class LaunchItem: Identifiable, ObservableObject {
     let name: String
     
     @Published var isEnabled: Bool
-    @Published var isSelected: Bool = true
+    /// Changing a login item affects future sessions and must be reviewed.
+    @Published var isSelected: Bool = false
     
     init(url: URL) {
         self.url = url
@@ -144,6 +145,11 @@ class SystemOptimizer: ObservableObject {
     
     private let fileManager = FileManager.default
     private let agentsPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")
+    private let launchctlRunner: (String, [String]) -> MaintenanceCommandResult
+
+    init(launchctlRunner: @escaping (String, [String]) -> MaintenanceCommandResult = runCheckedMaintenanceCommand) {
+        self.launchctlRunner = launchctlRunner
+    }
     
     // MARK: - 一键优化
     func performOneClickOptimization() async -> (success: Bool, message: String) {
@@ -423,12 +429,28 @@ class SystemOptimizer: ObservableObject {
         let newUrl = currentUrl.deletingPathExtension().appendingPathExtension(newExtension)
         
         do {
-            try fileManager.moveItem(at: currentUrl, to: newUrl)
-            
             if item.isEnabled {
-                _ = runCommand("launchctl unload \"\(currentUrl.path)\"")
+                let result = launchctlRunner("/bin/launchctl", ["unload", currentUrl.path])
+                // An agent may already be unloaded. Renaming the plist still
+                // disables it for future sessions, so a nonzero unload status
+                // is diagnostic rather than a reason to leave it enabled.
+                if !result.success { print("Launch agent was not unloaded: \(result.output)") }
+                do {
+                    try fileManager.moveItem(at: currentUrl, to: newUrl)
+                } catch {
+                    if result.success {
+                        _ = launchctlRunner("/bin/launchctl", ["load", currentUrl.path])
+                    }
+                    throw error
+                }
             } else {
-                _ = runCommand("launchctl load \"\(newUrl.path)\"")
+                try fileManager.moveItem(at: currentUrl, to: newUrl)
+                let result = launchctlRunner("/bin/launchctl", ["load", newUrl.path])
+                guard result.success else {
+                    try? fileManager.moveItem(at: newUrl, to: currentUrl)
+                    print("Failed to load launch agent: \(result.output)")
+                    return false
+                }
             }
             
             await scanLaunchAgents()
@@ -443,10 +465,12 @@ class SystemOptimizer: ObservableObject {
     func removeAgent(_ item: LaunchItem) async {
         do {
             if item.isEnabled {
-                _ = runCommand("launchctl unload \"\(item.url.path)\"")
+                let result = launchctlRunner("/bin/launchctl", ["unload", item.url.path])
+                if !result.success {
+                    print("[Optimizer] ⚠️ Failed to unload launch agent: \(result.output)")
+                }
             }
-            // ⚠️ 安全修复: 使用trashItem代替removeItem
-            try fileManager.trashItem(at: item.url, resultingItemURL: nil)
+            try DeletionLogService.shared.trashItem(at: item.url, category: "LaunchAgents")
             print("[Optimizer] ✅ Moved launch agent to trash: \(item.name)")
             await scanLaunchAgents()
         } catch {

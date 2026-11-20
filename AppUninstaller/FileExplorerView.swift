@@ -1,5 +1,11 @@
 import SwiftUI
 
+enum FileExplorerTerminalLaunch {
+    static func arguments(for directory: URL) -> [String] {
+        ["-a", "Terminal", directory.path]
+    }
+}
+
 struct FileExplorerView: View {
     @StateObject private var service = FileExplorerService()
     @ObservedObject private var loc = LocalizationManager.shared
@@ -7,6 +13,7 @@ struct FileExplorerView: View {
     @State private var showNewFileDialog = false
     @State private var showRenameDialog = false
     @State private var showDeleteConfirmation = false
+    @State private var deletionError: String?
     @State private var newItemName = ""
     @State private var selectedItem: ExplorerFileItem?
     @State private var pathInputText = ""
@@ -76,12 +83,11 @@ struct FileExplorerView: View {
         .confirmationDialog(loc.text("确认删除", "Confirm Deletion"), isPresented: $showDeleteConfirmation) {
             Button(loc.text("移至废纸篓", "Move to Trash"), role: .destructive) {
                 if let item = selectedItem {
-                    try? service.deleteItem(item, moveToTrash: true)
-                }
-            }
-            Button(loc.text("永久删除", "Delete Permanently"), role: .destructive) {
-                if let item = selectedItem {
-                    try? service.deleteItem(item, moveToTrash: false)
+                    do {
+                        try service.deleteItem(item)
+                    } catch {
+                        deletionError = error.localizedDescription
+                    }
                 }
             }
             Button(loc.text("取消", "Cancel"), role: .cancel) {}
@@ -89,6 +95,19 @@ struct FileExplorerView: View {
             if let item = selectedItem {
                 Text(loc.text("确定要删除“\(item.name)”吗？", "Are you sure you want to delete \"\(item.name)\"?"))
             }
+        }
+        .alert(
+            loc.text("无法移至废纸篓", "Could Not Move to Trash"),
+            isPresented: Binding(
+                get: { deletionError != nil },
+                set: { if !$0 { deletionError = nil } }
+            )
+        ) {
+            Button(loc.text("好", "OK"), role: .cancel) {
+                deletionError = nil
+            }
+        } message: {
+            Text(deletionError ?? "")
         }
     }
     
@@ -388,24 +407,9 @@ struct FileExplorerView: View {
     // MARK: - Open Terminal
     
     private func openTerminalAtCurrentPath() {
-        let path = service.currentPath.path
-        let escapedPath = path.replacingOccurrences(of: "'", with: "'\\''")
-        
-        // 使用 osascript 命令 - 尝试在现有窗口执行，如果没有窗口则创建一个
-        let script = """
-        tell application "Terminal"
-            if (count of windows) > 0 then
-                do script "cd '\(escapedPath)'" in front window
-            else
-                do script "cd '\(escapedPath)'"
-            end if
-            activate
-        end tell
-        """
-        
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = FileExplorerTerminalLaunch.arguments(for: service.currentPath)
         
         do {
             try process.run()

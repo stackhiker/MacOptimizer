@@ -587,11 +587,10 @@ import SwiftUI
     }
 
     private var groupMenu: some View {
-        Menu { Button(localized("许可类型", "Permission Type")) {} } label: {
-            Text(localized("分组方式 许可类型 ▾", "Group by Permission Type ▾"))
-                .font(.system(size: 10, weight: .medium)).foregroundColor(.white.opacity(0.57))
-        }
-        .menuStyle(.borderlessButton).fixedSize()
+        Text(localized("分组方式 许可类型", "Group by Permission Type"))
+            .font(.system(size: 10, weight: .medium))
+            .foregroundColor(.white.opacity(0.57))
+            .fixedSize()
     }
 
     private var visibleSources: [PrivacySource] {

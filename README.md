@@ -26,7 +26,7 @@ MacOptimizer is a system optimization tool designed specifically for macOS, feat
 特别推出AI影视与设计平台，专注于AI短剧，AI设计智能体平台。体验地址：https://zaomeng.art
 
 ### 🌐 Multi-Language Support (New!)
-- **Chinese & English** - Switch between languages with one click
+- **Six Languages** - Simplified Chinese, Traditional Chinese, English, Japanese, Korean, and Russian
 - **Persistent Settings** - Language preference is saved automatically
 - **Full Coverage** - All UI elements support localization
 
@@ -59,21 +59,28 @@ MacOptimizer is a system optimization tool designed specifically for macOS, feat
 - **Log Files** - Clean system and app logs
 - **Categorized Display** - Group by type, support selective cleaning
 
+### ✨ Smart Scan
+- **Unified Review** - Review selected cleanup, suspicious-item, startup, and performance actions before running
+- **Duplicate Files** - Size and quick-sample filtering followed by full SHA-256 verification
+- **Similar Photos** - Bounded thumbnail analysis that avoids decoding full-resolution images
+- **Safe Defaults** - Duplicate files, similar photos, startup items, and high-memory apps start unselected
+- **Recoverable Cleanup** - Supported files move to Trash; every duplicate or similar group retains at least one copy
+
 ### ⚡ System Optimizer
-- **Startup Items** - View and disable startup items
-- **Memory Release** - One-click system memory cleanup
-- **System Acceleration** - Optimize system performance
+- **Startup Items** - Review and explicitly select launch agents to disable for future logins
+- **Memory Review** - Inspect memory pressure and choose applications to quit normally
+- **Cancelable Maintenance** - Run bounded DNS, Mail, Spotlight, and Time Machine maintenance with stop support
 
 ### 🔍 Large File Finder
 - **Smart Scanning** - Quickly locate space-consuming files
-- **Multi-Directory Scan** - Scan all files in home directory
+- **Safe Traversal** - Skip Library, Trash, app bundles, Git metadata, and symbolic-link directories
 - **Visual Display** - Clear file size and location display
-- **Quick Cleanup** - Direct delete or move to trash
+- **Recoverable Cleanup** - Explicitly selected files move to Trash
 
 ### 🗑️ Trash Manager
-- **View Contents** - Browse all files in trash
+- **View Contents** - Browse the current user's system Trash
 - **Space Statistics** - Show trash space usage
-- **One-Click Empty** - Quickly empty trash to free space
+- **Reviewed Emptying** - Permanently remove only selected and confirmed Trash items
 
 ### ✨ Deep Clean
 - **Orphaned File Scan** - Scan residual files from uninstalled apps
@@ -219,7 +226,7 @@ MacOptimizer/
 - [ ] Scheduled cleanup tasks
 - [x] Menu bar widget
 - [x] App update detection
-- [ ] Duplicate file finder
+- [x] Duplicate file finder
 - [x] Privacy protection (browsing history cleanup)
 
 ---

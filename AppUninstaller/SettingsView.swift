@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var loc = LocalizationManager.shared
+    @ObservedObject private var ignoreStore = ScanResultIgnoreStore.shared
     @StateObject private var updateService = UpdateCheckerService.shared
     @AppStorage("autoCheckUpdates") private var autoCheckUpdates = true
     @State private var showAISettings = false
@@ -113,13 +114,17 @@ struct SettingsView: View {
                     }
 
                     Divider().opacity(0.5)
-                    
+
+                    exclusionsSection
+
+                    Divider().opacity(0.5)
+
                     updateSection
                 }
                 .padding(24)
             }
         }
-        .frame(width: 520, height: 520)
+        .frame(width: 560, height: 620)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             DispatchQueue.main.async {
@@ -138,6 +143,83 @@ struct SettingsView: View {
             .frame(width: 620, height: 540)
             .background(Color(nsColor: .windowBackgroundColor))
             .preferredColorScheme(.dark)
+        }
+    }
+
+    private var exclusionsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(t("扫描排除项", "掃描排除項目", "Scan Exclusions", "スキャン除外項目", "검사 제외 항목", "Исключения сканирования"))
+                        .font(.headline)
+                    Text(t(
+                        "在扫描结果中点“忽略”的路径会列在这里，并在后续扫描中跳过。",
+                        "在掃描結果中點選「忽略」的路徑會列在這裡，並在後續掃描中略過。",
+                        "Paths ignored from scan results appear here and are skipped by future scans.",
+                        "スキャン結果で無視したパスはここに表示され、今後のスキャンで除外されます。",
+                        "검사 결과에서 무시한 경로가 여기에 표시되며 이후 검사에서 제외됩니다.",
+                        "Пути, проигнорированные в результатах, отображаются здесь и пропускаются при следующих проверках."
+                    ))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                }
+                Spacer()
+                if !ignoreStore.ignoredPaths.isEmpty {
+                    Button(t("全部恢复", "全部恢復", "Restore All", "すべて復元", "모두 복원", "Восстановить все")) {
+                        ignoreStore.restoreAll()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            if ignoreStore.ignoredPaths.isEmpty {
+                HStack(spacing: 9) {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                    Text(t("没有排除项", "沒有排除項目", "No excluded paths", "除外パスはありません", "제외된 경로 없음", "Исключённых путей нет"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(12)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 1) {
+                        ForEach(ignoreStore.ignoredPaths.sorted(), id: \.self) { path in
+                            HStack(spacing: 10) {
+                                Image(systemName: "nosign")
+                                    .foregroundColor(.orange)
+                                    .frame(width: 18)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(URL(fileURLWithPath: path).lastPathComponent)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(path)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer()
+                                Button(t("恢复", "恢復", "Restore", "復元", "복원", "Восстановить")) {
+                                    ignoreStore.restore(URL(fileURLWithPath: path))
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.04))
+                        }
+                    }
+                }
+                .frame(maxHeight: 170)
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.7)
+                }
+            }
         }
     }
 

@@ -138,6 +138,7 @@ class DeepCleanScanner: ObservableObject {
     @Published var scanStatus: String = ""
     @Published var currentScanningUrl: String = ""
     @Published var completedCategories: Set<DeepCleanCategory> = []
+    @Published private(set) var enabledCategories: Set<DeepCleanCategory> = Set(DeepCleanCategory.allCases)
     
     // 统计数据
     @Published var totalSize: Int64 = 0
@@ -246,6 +247,8 @@ class DeepCleanScanner: ObservableObject {
     @MainActor
     func startScan() async {
         guard scanTask == nil, !isScanning, !isCleaning, !Task.isCancelled else { return }
+        let categories = Self.scanOrder.filter { enabledCategories.contains($0) }
+        guard !categories.isEmpty else { return }
         reset()
         let id = UUID()
         activeScanID = id
@@ -253,7 +256,7 @@ class DeepCleanScanner: ObservableObject {
         scanStatus = LocalizationManager.shared.text("正在准备…", "Preparing…")
         let task = Task {
             await DeepCleanScanSession.$id.withValue(id) {
-                await self.performScan(id: id)
+                await self.performScan(id: id, categories: categories)
             }
         }
         scanTask = task
@@ -275,8 +278,20 @@ class DeepCleanScanner: ObservableObject {
         isScanning = false
     }
 
-    private func performScan(id: UUID) async {
-        let categories: [DeepCleanCategory] = [.junkFiles, .systemLogs, .systemCaches, .appResiduals, .largeFiles, .installationResidues]
+    private static let scanOrder: [DeepCleanCategory] = [
+        .junkFiles, .systemLogs, .systemCaches, .appResiduals, .largeFiles, .installationResidues
+    ]
+
+    @MainActor
+    func setCategory(_ category: DeepCleanCategory, enabled: Bool) {
+        if enabled {
+            enabledCategories.insert(category)
+        } else if enabledCategories.count > 1 {
+            enabledCategories.remove(category)
+        }
+    }
+
+    private func performScan(id: UUID, categories: [DeepCleanCategory]) async {
         for (index, category) in categories.enumerated() {
             guard !Task.isCancelled else { return }
             await MainActor.run {

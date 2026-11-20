@@ -668,8 +668,9 @@ class JunkCleaner: ObservableObject {
                     errors.append(error as NSError)
                     return !Task.isCancelled
                 }) else { continue }
-            for case let url as URL in entries {
+            while let entry = entries.nextObject() {
                 guard !Task.isCancelled else { break }
+                guard let url = entry as? URL else { continue }
                 guard let values = try? url.resourceValues(forKeys: Set(keys)) else { continue }
                 if values.isSymbolicLink == true { entries.skipDescendants(); continue }
                 if InstallationResidueScanner.excludesGenericCleanup(url) {

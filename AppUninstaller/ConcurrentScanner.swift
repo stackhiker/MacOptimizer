@@ -257,6 +257,49 @@ import CryptoKit
 
 /// Bounded-memory hashing, with cancellation checked between 1 MiB reads.
 enum FileHashing {
+    /// Reads only the beginning and end of large files. This is a candidate
+    /// filter, never the final duplicate decision; matching candidates still
+    /// receive a complete SHA-256 pass.
+    static func quickFingerprint(
+        at url: URL,
+        sampleSize: Int = 64 * 1024,
+        shouldCancel: () -> Bool = { Task.isCancelled }
+    ) -> String? {
+        guard sampleSize > 0, !shouldCancel(),
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        do {
+            let length = try handle.seekToEnd()
+            guard !shouldCancel() else { return nil }
+            try handle.seek(toOffset: 0)
+
+            var digest = SHA256()
+            var bigEndianLength = length.bigEndian
+            withUnsafeBytes(of: &bigEndianLength) { digest.update(data: Data($0)) }
+
+            if length <= UInt64(sampleSize * 2) {
+                if let data = try handle.read(upToCount: Int(length)), !data.isEmpty {
+                    digest.update(data: data)
+                }
+            } else {
+                if let head = try handle.read(upToCount: sampleSize), !head.isEmpty {
+                    digest.update(data: head)
+                }
+                guard !shouldCancel() else { return nil }
+                try handle.seek(toOffset: length - UInt64(sampleSize))
+                if let tail = try handle.read(upToCount: sampleSize), !tail.isEmpty {
+                    digest.update(data: tail)
+                }
+            }
+
+            guard !shouldCancel() else { return nil }
+            return digest.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch {
+            return nil
+        }
+    }
+
     static func md5(at url: URL, shouldCancel: () -> Bool = { Task.isCancelled }) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
@@ -267,6 +310,21 @@ enum FileHashing {
                 guard let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty else { break }
                 digest.update(data: data)
             }
+            return digest.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch { return nil }
+    }
+
+    static func sha256(at url: URL, shouldCancel: () -> Bool = { Task.isCancelled }) -> String? {
+        guard !shouldCancel(), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var digest = SHA256()
+        do {
+            while true {
+                if shouldCancel() { return nil }
+                guard let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty else { break }
+                digest.update(data: data)
+            }
+            guard !shouldCancel() else { return nil }
             return digest.finalize().map { String(format: "%02x", $0) }.joined()
         } catch { return nil }
     }

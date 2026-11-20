@@ -136,6 +136,22 @@ struct NetworkDetailView: View {
                                         Text(loc.text("正在测试", "Testing"))
                                             .font(.headline)
                                             .foregroundColor(.cyan)
+                                        Button(loc.text("停止", "Stop")) {
+                                            systemMonitor.cancelSpeedTest()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.caption)
+                                        .foregroundColor(.white.opacity(0.75))
+                                    } else if systemMonitor.speedTestError != nil {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 28))
+                                            .foregroundColor(.orange)
+                                        Button(loc.text("重试", "Retry")) {
+                                            systemMonitor.runSpeedTest()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.caption)
+                                        .foregroundColor(.white)
                                     } else if systemMonitor.speedTestResult > 0 {
                                         Image(systemName: "checkmark.circle.fill")
                                             .font(.system(size: 40))
@@ -199,9 +215,14 @@ struct NetworkDetailView: View {
                                 }
                             } else {
                                 // Placeholder when no test result yet
-                                Text(systemMonitor.isTestingSpeed ? loc.text("正在测速...", "Testing speed...") : loc.text("点击开始测试", "Click to start the test"))
+                                Text(
+                                    systemMonitor.isTestingSpeed
+                                        ? loc.text("正在测速...", "Testing speed...")
+                                        : (systemMonitor.speedTestError ?? loc.text("点击开始测试", "Click to start the test"))
+                                )
                                     .font(.system(size: 14))
-                                    .foregroundColor(.white.opacity(0.5))
+                                    .foregroundColor(systemMonitor.speedTestError == nil ? .white.opacity(0.5) : .orange)
+                                    .lineLimit(3)
                             }
                             
                             Spacer()

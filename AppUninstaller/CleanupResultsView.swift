@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 
 struct CleanupResultsView: View {
     let cleanedSize: Int64
@@ -6,6 +8,7 @@ struct CleanupResultsView: View {
     let recommendations: [CleanupRecommendation]
     let onDismiss: () -> Void
     @ObservedObject private var loc = LocalizationManager.shared
+    @State private var exportError: String?
     
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: cleanedSize, countStyle: .file)
@@ -41,11 +44,16 @@ struct CleanupResultsView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.white)
                     Spacer()
-                    Button(action: {}) {
+                    Menu {
+                        Button(loc.text("导出清理报告", "Export Cleanup Report")) {
+                            exportReport()
+                        }
+                    } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
                     }
+                    .menuStyle(.borderlessButton)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -132,6 +140,35 @@ struct CleanupResultsView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 24)
             }
+        }
+        .alert(
+            loc.text("无法导出报告", "Could Not Export Report"),
+            isPresented: Binding(
+                get: { exportError != nil },
+                set: { if !$0 { exportError = nil } }
+            )
+        ) {
+            Button(loc.text("好", "OK"), role: .cancel) { exportError = nil }
+        } message: {
+            Text(exportError ?? "")
+        }
+    }
+
+    private func exportReport() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = "MacOptimizer-Cleanup-Report.txt"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        let report = CleanupReportExporter.makeReport(
+            cleanedSize: cleanedSize,
+            cleanedCount: cleanedCount,
+            failedFiles: [],
+            totalAttempted: cleanedCount
+        )
+        do {
+            try report.write(to: destination, atomically: true, encoding: .utf8)
+        } catch {
+            exportError = error.localizedDescription
         }
     }
 }

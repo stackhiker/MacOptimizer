@@ -197,28 +197,28 @@ struct TrashBinsReplicaView: View {
 
                     benefit(
                         image: "trash_benefit_empty",
-                        title: localized("立即清倒所有废纸篓", "立即清空所有垃圾桶", "Empty all Trash instantly", "すべてのゴミ箱をすぐに空にする", "모든 휴지통 즉시 비우기", "Мгновенная очистка всех Корзин"),
+                        title: localized("集中检查系统废纸篓", "集中檢查系統垃圾桶", "Review system Trash in one place", "システムのゴミ箱をまとめて確認", "시스템 휴지통 한곳에서 검토", "Просмотр системной Корзины в одном месте"),
                         description: localized(
-                            "无需逐个浏览驱动器和应用来查找废纸篓。",
-                            "無需逐一瀏覽磁碟和應用程式來尋找垃圾桶。",
-                            "No need to browse drives and apps looking for their Trash.",
-                            "ドライブやアプリごとにゴミ箱を探す必要はありません。",
-                            "드라이브와 앱을 하나씩 확인하며 휴지통을 찾을 필요가 없습니다.",
-                            "Не нужно искать Корзину отдельно на каждом диске и в каждом приложении."
+                            "查看当前用户系统废纸篓中的项目、大小和路径。",
+                            "查看目前使用者系統垃圾桶中的項目、大小和路徑。",
+                            "See items, sizes, and paths in the current user's system Trash.",
+                            "現在のユーザーのシステムゴミ箱にある項目、サイズ、パスを確認します。",
+                            "현재 사용자의 시스템 휴지통에서 항목, 크기 및 경로를 확인합니다.",
+                            "Просматривайте элементы, размеры и пути в системной Корзине текущего пользователя."
                         )
                     )
                     .padding(.top, 39)
 
                     benefit(
                         image: "trash_benefit_finder",
-                        title: localized("避免各种“访达”错误", "避免各種 Finder 錯誤", "Avoid all kinds of Finder errors", "Finderのさまざまなエラーを回避", "다양한 Finder 오류 방지", "Защита от ошибок Finder"),
+                        title: localized("删除前明确复核", "刪除前明確複核", "Review before permanent deletion", "完全に削除する前に確認", "영구 삭제 전 검토", "Проверка перед удалением навсегда"),
                         description: localized(
-                            "即使遇到问题，也能可靠地清倒废纸篓。",
-                            "即使遇到問題，也能可靠地清空垃圾桶。",
-                            "Make sure your Trash is emptied regardless of any issues.",
-                            "問題があっても、ゴミ箱を確実に空にします。",
-                            "문제가 있어도 휴지통을 확실하게 비웁니다.",
-                            "Надёжно очищает Корзину даже при возникновении проблем."
+                            "只有明确选择并确认的项目才会永久删除，失败项会保留。",
+                            "只有明確選擇並確認的項目才會永久刪除，失敗項目會保留。",
+                            "Only selected and confirmed items are deleted permanently; failed items remain visible.",
+                            "選択して確認した項目のみ完全に削除され、失敗した項目は表示されたままです。",
+                            "선택하고 확인한 항목만 영구 삭제되며 실패한 항목은 계속 표시됩니다.",
+                            "Навсегда удаляются только выбранные и подтверждённые элементы; ошибки остаются видимыми."
                         )
                     )
                     .padding(.top, 41)

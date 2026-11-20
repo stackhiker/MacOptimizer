@@ -54,11 +54,11 @@ enum OptimizerTask: String, CaseIterable, Identifiable {
     var englishDescription: String {
         switch self {
         case .networkOptimize: return "Refresh DNS cache and report whether the system accepted the commands. Network settings are kept."
-        case .bootOptimize: return "Disable unnecessary launch agents and login items to speed up Mac startup."
+        case .bootOptimize: return "Review launch agents and disable explicitly selected items for future logins."
         case .memoryOptimize: return "Choose unneeded applications to quit normally, then inspect memory usage and pressure."
         case .appAccelerate: return "Move eligible app cache files untouched for 30 days to Trash. Running apps are skipped."
-        case .heavyConsumers: return "Quit apps that are using too much processing power."
-        case .launchAgents: return "Manage helper applications that launch automatically."
+        case .heavyConsumers: return "Ask explicitly selected high-CPU applications to quit normally."
+        case .launchAgents: return "Stop explicitly selected launch agents for the current session."
         case .hungApps: return "Request a normal quit; save dialogs and applications that remain running are respected."
         }
     }
@@ -79,18 +79,22 @@ enum OptimizerTask: String, CaseIterable, Identifiable {
     }
     
     func description(for language: AppLanguage) -> String {
-        if self == .appAccelerate { return language == .chinese ? "将 30 天未修改且未访问的旧缓存文件移到废纸篓，跳过运行中的应用。" : englishDescription }
-        if self == .hungApps { return language == .chinese ? "请求正常退出，保留保存对话框和仍在运行的应用。" : englishDescription }
-        if self == .networkOptimize { return language == .chinese ? "刷新 DNS 缓存并报告实际结果，保留网络设置。" : englishDescription }
         let values: [AppLanguage: String]
         switch self {
-        case .networkOptimize: values = [.chinese: "刷新 DNS 与网络缓存，帮助解决连接和域名解析问题。", .traditionalChinese: "重新整理 DNS 與網路快取，協助解決連線和網域解析問題。", .english: englishDescription, .japanese: "DNSとネットワークキャッシュを更新し、接続や名前解決の問題を改善します。", .korean: "DNS 및 네트워크 캐시를 새로 고쳐 연결과 도메인 확인 문제를 해결합니다.", .russian: "Обновляет кэш DNS и сети, помогая устранить проблемы подключения и разрешения имён."]
-        case .bootOptimize: values = [.chinese: "管理不必要的启动代理和登录项，加快 Mac 启动速度。", .traditionalChinese: "管理不必要的啟動代理程式和登入項目，加快 Mac 啟動速度。", .english: englishDescription, .japanese: "不要な起動エージェントとログイン項目を管理し、Macの起動を高速化します。", .korean: "불필요한 시작 에이전트와 로그인 항목을 관리하여 Mac 부팅 속도를 높입니다.", .russian: "Управляет ненужными агентами запуска и объектами входа, ускоряя запуск Mac."]
-        case .memoryOptimize: values = [.chinese: "选择不需要的应用并正常退出，查看内存占用和压力变化。", .traditionalChinese: "釋放記憶體並減少背景佔用，提升系統回應速度。", .english: englishDescription, .japanese: "メモリを解放してバックグラウンドの使用量を減らし、応答性を向上させます。", .korean: "메모리를 확보하고 백그라운드 사용량을 줄여 시스템 반응 속도를 높입니다.", .russian: "Освобождает память и снижает фоновую нагрузку, повышая отзывчивость системы."]
-        case .appAccelerate: values = [.chinese: "清理应用缓存并优化数据，让应用启动更快。", .traditionalChinese: "清理應用程式快取並最佳化資料，讓應用程式啟動更快。", .english: englishDescription, .japanese: "アプリのキャッシュとデータを最適化し、起動を高速化します。", .korean: "앱 캐시와 데이터를 최적화하여 앱을 더 빠르게 실행합니다.", .russian: "Оптимизирует кэш и данные приложений, ускоряя их запуск."]
-        case .heavyConsumers: values = [.chinese: "找出占用过多处理器或内存的应用，并在不需要时将其关闭。", .traditionalChinese: "找出佔用過多處理器或記憶體的應用程式，並在不需要時將其關閉。", .english: englishDescription, .japanese: "CPUやメモリを大量に使用するアプリを見つけ、不要な場合は終了します。", .korean: "CPU 또는 메모리를 과도하게 사용하는 앱을 찾아 필요하지 않을 때 종료합니다.", .russian: "Находит приложения с высокой нагрузкой на процессор или память и позволяет завершить ненужные."]
-        case .launchAgents: values = [.chinese: "管理随应用自动启动的辅助程序。", .traditionalChinese: "管理隨應用程式自動啟動的輔助程式。", .english: englishDescription, .japanese: "アプリとともに自動起動する補助プログラムを管理します。", .korean: "앱과 함께 자동으로 실행되는 도우미 프로그램을 관리합니다.", .russian: "Управляет вспомогательными программами, запускаемыми автоматически."]
-        case .hungApps: values = [.chinese: "强制退出无响应的应用以释放系统资源。", .traditionalChinese: "強制結束無回應的應用程式以釋放系統資源。", .english: englishDescription, .japanese: "応答しないアプリを強制終了してシステムリソースを解放します。", .korean: "응답하지 않는 앱을 강제 종료하여 시스템 리소스를 확보합니다.", .russian: "Принудительно завершает зависшие приложения, освобождая ресурсы системы."]
+        case .networkOptimize:
+            values = [.chinese: "刷新 DNS 缓存并报告实际结果，保留网络设置。", .traditionalChinese: "重新整理 DNS 快取並回報實際結果，保留網路設定。", .english: englishDescription, .japanese: "DNSキャッシュを更新して実際の結果を報告し、ネットワーク設定は保持します。", .korean: "DNS 캐시를 새로 고치고 실제 결과를 보고하며 네트워크 설정은 유지합니다.", .russian: "Обновляет кэш DNS и сообщает фактический результат, сохраняя настройки сети."]
+        case .bootOptimize:
+            values = [.chinese: "检查启动代理，并仅为下次登录禁用明确选择的项目。", .traditionalChinese: "檢查啟動代理程式，並僅在下次登入時停用明確選取的項目。", .english: englishDescription, .japanese: "起動エージェントを確認し、明示的に選択した項目だけを次回ログイン時から無効にします。", .korean: "시작 에이전트를 검토하고 명시적으로 선택한 항목만 다음 로그인부터 비활성화합니다.", .russian: "Проверяет агенты запуска и отключает при следующих входах только явно выбранные элементы."]
+        case .memoryOptimize:
+            values = [.chinese: "选择不需要的应用并请求正常退出，然后检查内存占用和压力。", .traditionalChinese: "選擇不需要的應用程式並要求正常結束，然後檢查記憶體用量與壓力。", .english: englishDescription, .japanese: "不要なアプリを選んで通常終了を要求し、その後にメモリ使用量と負荷を確認します。", .korean: "불필요한 앱을 선택해 정상 종료를 요청한 뒤 메모리 사용량과 압력을 확인합니다.", .russian: "Выберите ненужные приложения для обычного завершения, затем проверьте использование и нагрузку памяти."]
+        case .appAccelerate:
+            values = [.chinese: "将 30 天未修改且未访问的旧应用缓存移到废纸篓，跳过运行中的应用。", .traditionalChinese: "將 30 天未修改且未存取的舊應用程式快取移到垃圾桶，略過執行中的應用程式。", .english: englishDescription, .japanese: "30日間変更・アクセスされていない古いアプリキャッシュをゴミ箱へ移動し、実行中のアプリは除外します。", .korean: "30일 동안 수정하거나 접근하지 않은 오래된 앱 캐시를 휴지통으로 옮기고 실행 중인 앱은 건너뜁니다.", .russian: "Перемещает в Корзину кэш приложений, не изменявшийся и не использовавшийся 30 дней; запущенные приложения пропускаются."]
+        case .heavyConsumers:
+            values = [.chinese: "请求明确选择的高 CPU 应用正常退出。", .traditionalChinese: "要求明確選取的高 CPU 應用程式正常結束。", .english: englishDescription, .japanese: "明示的に選択したCPU使用率の高いアプリに通常終了を要求します。", .korean: "명시적으로 선택한 CPU 사용량이 높은 앱에 정상 종료를 요청합니다.", .russian: "Запрашивает обычное завершение явно выбранных приложений с высокой нагрузкой на процессор."]
+        case .launchAgents:
+            values = [.chinese: "停止本次会话中明确选择的启动代理。", .traditionalChinese: "停止本次工作階段中明確選取的啟動代理程式。", .english: englishDescription, .japanese: "現在のセッションで明示的に選択した起動エージェントを停止します。", .korean: "현재 세션에서 명시적으로 선택한 시작 에이전트를 중지합니다.", .russian: "Останавливает явно выбранные агенты запуска в текущем сеансе."]
+        case .hungApps:
+            values = [.chinese: "请求无响应应用正常退出；保留保存对话框和仍在运行的应用。", .traditionalChinese: "要求無回應的應用程式正常結束；保留儲存對話框與仍在執行的應用程式。", .english: englishDescription, .japanese: "応答しないアプリに通常終了を要求し、保存ダイアログや終了しないアプリはそのままにします。", .korean: "응답하지 않는 앱에 정상 종료를 요청하며 저장 대화상자와 계속 실행 중인 앱은 그대로 둡니다.", .russian: "Запрашивает обычное завершение зависших приложений, не закрывая диалоги сохранения и приложения, которые продолжают работать."]
         }
         return values[language] ?? englishDescription
     }
@@ -126,6 +130,42 @@ struct LaunchAgentItem: Identifiable, Equatable {
     var isSelected: Bool = false
 }
 
+struct OptimizerCPURecord: Equatable {
+    let pid: Int32
+    let cpu: Double
+}
+
+struct OptimizerStateRecord: Equatable {
+    let pid: Int32
+    let state: String
+}
+
+/// Pure parsing keeps process I/O off the main actor and makes ps output
+/// handling independently testable.
+enum OptimizerProcessSnapshotParser {
+    static func cpuRecords(from output: String, limit: Int = 15) -> [OptimizerCPURecord] {
+        output.components(separatedBy: .newlines).compactMap { line in
+            let parts = line.split(whereSeparator: { $0.isWhitespace })
+            guard parts.count >= 2,
+                  let pid = Int32(parts[0]),
+                  let cpu = Double(parts[1]),
+                  cpu > 1 else { return nil }
+            return OptimizerCPURecord(pid: pid, cpu: cpu)
+        }.prefix(limit).map { $0 }
+    }
+
+    static func hungRecords(from output: String) -> [OptimizerStateRecord] {
+        output.components(separatedBy: .newlines).compactMap { line in
+            let parts = line.split(whereSeparator: { $0.isWhitespace })
+            guard parts.count >= 2,
+                  let pid = Int32(parts[0]) else { return nil }
+            let state = String(parts[1])
+            guard state.contains("U") || state.contains("Z") else { return nil }
+            return OptimizerStateRecord(pid: pid, state: state)
+        }
+    }
+}
+
 // MARK: - Service
 class OptimizerService: ObservableObject {
     static let shared = OptimizerService()
@@ -159,9 +199,17 @@ class OptimizerService: ObservableObject {
     @Published var bootAlertIgnored = false
     private var bootTaskSucceeded = false
     private let taskExecutor: (@MainActor (OptimizerTask) async -> Bool)?
+    private let userLaunchAgentsPath: URL
+    private let commandRunner = MaintenanceCommandRunner()
+    private let fileCleanupCancellation = MaintenanceCancellationToken()
 
-    init(taskExecutor: (@MainActor (OptimizerTask) async -> Bool)? = nil) {
+    init(
+        taskExecutor: (@MainActor (OptimizerTask) async -> Bool)? = nil,
+        userLaunchAgentsPath: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents")
+    ) {
         self.taskExecutor = taskExecutor
+        self.userLaunchAgentsPath = userLaunchAgentsPath
     }
     
     func toggleTaskSelection(_ task: OptimizerTask) {
@@ -204,6 +252,7 @@ class OptimizerService: ObservableObject {
         guard !isExecuting, !Task.isCancelled else { return }
         isExecuting = true
         executionWasCancelled = false
+        fileCleanupCancellation.reset()
         completedTasks.removeAll()
         failedTasks.removeAll()
         taskMessages.removeAll()
@@ -258,6 +307,8 @@ class OptimizerService: ObservableObject {
     func cancelExecution() {
         guard isExecuting else { return }
         executionWasCancelled = true
+        commandRunner.cancel()
+        fileCleanupCancellation.cancel()
         memoryConfirmation = .cancelled
         showMemoryConfirmAlert = false
         showBootConfirmAlert = false
@@ -299,41 +350,27 @@ class OptimizerService: ObservableObject {
         
     }
     
-    @MainActor
-    private func fetchHeavyConsumers() {
-        // Run ps command to get top CPU consumers
-        // ps -Aceo pid,%cpu,comm -r | head -n 10
-        let task = Process()
-        task.launchPath = "/bin/bash"
-        task.arguments = ["-c", "ps -Aceo pid,%cpu,comm -r | head -n 15"]
-        
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.launch()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        if let output = String(data: data, encoding: .utf8) {
-            var items: [OptimizerProcessItem] = []
-            let lines = output.components(separatedBy: .newlines).dropFirst() // Skip header
-            
-            for line in lines {
-                let parts = line.trimmingCharacters(in: .whitespaces).components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if parts.count >= 3, let pid = Int32(parts[0]), let cpu = Double(parts[1]) {
-                    if cpu > 1.0 { // Filter apps using > 1% CPU (simulated threshold for "Heavy")
-                         // Get app name and icon
-                        if let app = NSRunningApplication(processIdentifier: pid) {
-                            // Exclude self
-                            if app.processIdentifier == ProcessInfo.processInfo.processIdentifier || app.activationPolicy != .regular || app.bundleIdentifier == "com.apple.finder" { continue }
-                            
-                            // Only show apps with icons (user visible)
-                            if let icon = app.icon, let name = app.localizedName {
-                                items.append(OptimizerProcessItem(id: pid, name: name, icon: icon, usageDescription: String(format: "%.1f%% CPU", cpu), bundleIdentifier: app.bundleIdentifier))
-                            }
-                        }
-                    }
-                }
+    private func fetchHeavyConsumers() async {
+        let result = await commandRunner.run("/bin/ps", ["-Aceo", "pid,%cpu,comm", "-r"])
+        guard !Task.isCancelled, result.success else { return }
+        let records = OptimizerProcessSnapshotParser.cpuRecords(from: result.output)
+
+        await MainActor.run {
+            self.heavyProcesses = records.compactMap { record in
+                guard let app = NSRunningApplication(processIdentifier: record.pid),
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      app.activationPolicy == .regular,
+                      app.bundleIdentifier != "com.apple.finder",
+                      let icon = app.icon,
+                      let name = app.localizedName else { return nil }
+                return OptimizerProcessItem(
+                    id: record.pid,
+                    name: name,
+                    icon: icon,
+                    usageDescription: String(format: "%.1f%% CPU", record.cpu),
+                    bundleIdentifier: app.bundleIdentifier
+                )
             }
-            self.heavyProcesses = items
         }
     }
     
@@ -369,34 +406,27 @@ class OptimizerService: ObservableObject {
         self.launchAgents = items
     }
     
-    @MainActor
-    private func fetchHungApps() {
-        // Detect apps in Uninterruptible sleep (U) or Zombie (Z) state
-        let task = Process()
-        task.launchPath = "/bin/bash"
-        task.arguments = ["-c", "ps -Aceo pid,state,comm | grep -e 'U' -e 'Z'"]
-        
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.launch()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        if let output = String(data: data, encoding: .utf8) {
-             var items: [OptimizerProcessItem] = []
-             let lines = output.components(separatedBy: .newlines)
-             for line in lines {
-                 let parts = line.trimmingCharacters(in: .whitespaces).components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                 if parts.count >= 3, (parts[1].contains("U") || parts[1].contains("Z")), let pid = Int32(parts[0]) {
-                     // Check if it's a gui app
-                     if let app = NSRunningApplication(processIdentifier: pid), let icon = app.icon, let name = app.localizedName {
-                         if app.processIdentifier == ProcessInfo.processInfo.processIdentifier || app.activationPolicy != .regular || app.bundleIdentifier == "com.apple.finder" { continue } // Exclude self and system applications
-                         let state = parts[1]
-                         let desc = state.contains("Z") ? "Zombie" : "Unresponsive"
-                         items.append(OptimizerProcessItem(id: pid, name: name, icon: icon, usageDescription: desc, bundleIdentifier: app.bundleIdentifier))
-                     }
-                 }
-             }
-             self.hungApps = items
+    private func fetchHungApps() async {
+        let result = await commandRunner.run("/bin/ps", ["-Aceo", "pid,state,comm"])
+        guard !Task.isCancelled, result.success else { return }
+        let records = OptimizerProcessSnapshotParser.hungRecords(from: result.output)
+
+        await MainActor.run {
+            self.hungApps = records.compactMap { record in
+                guard let app = NSRunningApplication(processIdentifier: record.pid),
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      app.activationPolicy == .regular,
+                      app.bundleIdentifier != "com.apple.finder",
+                      let icon = app.icon,
+                      let name = app.localizedName else { return nil }
+                return OptimizerProcessItem(
+                    id: record.pid,
+                    name: name,
+                    icon: icon,
+                    usageDescription: record.state.contains("Z") ? "Zombie" : "Unresponsive",
+                    bundleIdentifier: app.bundleIdentifier
+                )
+            }
         }
     }
     
@@ -415,7 +445,7 @@ class OptimizerService: ObservableObject {
         var completed = 0
         for item in items {
             if executionWasCancelled || Task.isCancelled { break }
-            let result = runCheckedMaintenanceCommand("/bin/launchctl", ["bootout", "gui/\(getuid())", item.path])
+            let result = await commandRunner.run("/bin/launchctl", ["bootout", "gui/\(getuid())", item.path])
             if result.success { completed += 1 } else { failures.append(item.name + ": " + result.output) }
             await Task.yield()
         }
@@ -471,8 +501,8 @@ class OptimizerService: ObservableObject {
     // MARK: - 网络优化
     private func performNetworkOptimization() async -> Bool {
         let loc = LocalizationManager.shared
-        let flush = runCheckedMaintenanceCommand("/usr/bin/dscacheutil", ["-flushcache"])
-        let responder = runCheckedMaintenanceCommand("/usr/bin/killall", ["-HUP", "mDNSResponder"])
+        let flush = await commandRunner.run("/usr/bin/dscacheutil", ["-flushcache"])
+        let responder = await commandRunner.run("/usr/bin/killall", ["-HUP", "mDNSResponder"])
         let success = flush.success && responder.success
         await MainActor.run {
             taskMessages[.networkOptimize] = success
@@ -499,19 +529,13 @@ class OptimizerService: ObservableObject {
 
     // 扫描启动代理
     @MainActor
-    private func scanBootAgents() {
+    func scanBootAgents() {
         bootAgentsToDisable.removeAll()
-        
-        let userAgentsPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")
+
+        let userAgentsPath = userLaunchAgentsPath
         
         // 安全白名单 - 这些不应该被禁用
         let safeAgents = ["com.apple.", "homebrew.", "com.github."]
-        
-        // 已知的可以安全禁用的常见启动代理（通常是自动更新程序）
-        let knownNonEssential = [
-            "update", "updater", "helper", "assistant", "agent",
-            "sync", "backup", "cloud", "autoupdate"
-        ]
         
         guard let agents = try? FileManager.default.contentsOfDirectory(atPath: userAgentsPath.path) else {
             return
@@ -524,9 +548,6 @@ class OptimizerService: ObservableObject {
             if safeAgents.contains(where: { agentLower.contains($0) }) {
                 continue
             }
-            
-            // 检查是否是已知的非必需启动项
-            let isNonEssential = knownNonEssential.contains { agentLower.contains($0) }
             
             let agentPath = userAgentsPath.appendingPathComponent(agent)
             let name = agent.replacingOccurrences(of: ".plist", with: "")
@@ -548,7 +569,9 @@ class OptimizerService: ObservableObject {
                 label: label,
                 icon: NSWorkspace.shared.icon(for: .propertyList),
                 isEnabled: isEnabled,
-                isSelected: isNonEssential // 默认选中非必需项
+                // A filename heuristic is not enough evidence to change a
+                // future login. Every launch agent requires explicit review.
+                isSelected: false
             ))
         }
         
@@ -564,7 +587,7 @@ class OptimizerService: ObservableObject {
         var completed = 0
         for item in items {
             if executionWasCancelled || Task.isCancelled { break }
-            let unload = runCheckedMaintenanceCommand("/bin/launchctl", ["unload", "-w", item.path])
+            let unload = await commandRunner.run("/bin/launchctl", ["unload", "-w", item.path])
             guard unload.success else { failures.append(item.name + ": " + unload.output); continue }
             do {
                 try FileManager.default.moveItem(atPath: item.path, toPath: item.path + ".disabled")
@@ -628,41 +651,62 @@ class OptimizerService: ObservableObject {
     }
 
     // 检测高内存应用
-    @MainActor
-    private func detectHighMemoryApps() -> Bool {
-        highMemoryApps.removeAll()
-        let result = runCheckedMaintenanceCommand("/bin/ps", ["-axo", "pid=,rss="])
+    private func detectHighMemoryApps() async -> Bool {
+        let result = await commandRunner.run("/bin/ps", ["-axo", "pid=,rss="])
         guard result.success else {
-            taskMessages[.memoryOptimize] = LocalizationManager.shared.text("无法读取应用内存：", "Cannot read application memory: ") + result.output
+            await MainActor.run {
+                highMemoryApps.removeAll()
+                taskMessages[.memoryOptimize] = LocalizationManager.shared.text("无法读取应用内存：", "Cannot read application memory: ") + result.output
+            }
             return false
         }
-        var candidates: [(app: NSRunningApplication, rss: Double)] = []
-        for line in result.output.components(separatedBy: .newlines) {
+
+        let usageRecords: [(pid: Int32, rss: Double)] = result.output.components(separatedBy: .newlines).compactMap { line in
             let parts = line.split(whereSeparator: { $0.isWhitespace })
-            guard parts.count == 2, let pid = Int32(parts[0]), let rss = Double(parts[1]), rss > 500_000,
-                  let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
-                  pid != ProcessInfo.processInfo.processIdentifier,
-                  let bundleID = app.bundleIdentifier, bundleID != "com.apple.finder",
-                  app.icon != nil, app.localizedName != nil else { continue }
-            candidates.append((app, rss))
+            guard parts.count == 2,
+                  let pid = Int32(parts[0]),
+                  let rss = Double(parts[1]),
+                  rss > 500_000 else { return nil }
+            return (pid, rss)
+        }.sorted { $0.rss > $1.rss }
+
+        return await MainActor.run {
+            highMemoryApps = usageRecords.compactMap { record in
+                guard let app = NSRunningApplication(processIdentifier: record.pid),
+                      app.activationPolicy == .regular,
+                      record.pid != ProcessInfo.processInfo.processIdentifier,
+                      let bundleID = app.bundleIdentifier,
+                      bundleID != "com.apple.finder",
+                      let icon = app.icon,
+                      let name = app.localizedName else { return nil }
+                return OptimizerProcessItem(
+                    id: record.pid,
+                    name: name,
+                    icon: icon,
+                    usageDescription: ByteCountFormatter.string(
+                        fromByteCount: Int64(record.rss * 1024),
+                        countStyle: .memory
+                    ),
+                    bundleIdentifier: bundleID
+                )
+            }
+            return true
         }
-        highMemoryApps = candidates.sorted { $0.rss > $1.rss }.compactMap { candidate in
-            guard let name = candidate.app.localizedName, let icon = candidate.app.icon else { return nil }
-            return OptimizerProcessItem(id: candidate.app.processIdentifier, name: name, icon: icon,
-                usageDescription: ByteCountFormatter.string(fromByteCount: Int64(candidate.rss * 1024), countStyle: .memory),
-                bundleIdentifier: candidate.app.bundleIdentifier)
-        }
-        return true
     }
 
     // MARK: - 应用加速
     private func performAppAcceleration() async -> Bool {
         let loc = LocalizationManager.shared
         let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches")
-        let cleaner = MaintenanceFileCleaner(isOwnerRunning: { owner in
-            NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == owner }
-        })
-        let result = cleaner.clean(root: root, kind: .cache, isCancelled: { self.executionWasCancelled || Task.isCancelled })
+        let runningOwners = await MainActor.run {
+            Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        }
+        let result = await MaintenanceFileCleaner.cleanOffMain(
+            root: root,
+            kind: .cache,
+            runningOwnerBundleIDs: runningOwners,
+            cancellation: fileCleanupCancellation
+        )
         await MainActor.run {
             taskMessages[.appAccelerate] = loc.text("已将 \(result.movedCount) 个旧缓存文件移到废纸篓；清空后才会释放磁盘空间。", "Moved \(result.movedCount) old cache files to Trash; empty it later to release disk space.")
             if !result.failures.isEmpty { taskMessages[.appAccelerate, default: ""] += "\n" + result.failures.joined(separator: "\n") }

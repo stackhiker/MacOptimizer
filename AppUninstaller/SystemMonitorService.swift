@@ -11,6 +11,79 @@ struct HighMemoryApp: Identifiable {
     let icon: NSImage?
 }
 
+private enum SpeedTestDownloadOutcome {
+    case success(bytes: Int64, duration: TimeInterval)
+    case failure(String)
+    case cancelled
+}
+
+private final class SpeedTestDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    private let expectedBytes: Int64
+    private let startedAt = Date()
+    private let onProgress: (Int64, Int64, TimeInterval) -> Void
+    private let onCompletion: (SpeedTestDownloadOutcome) -> Void
+    private var downloadedBytes: Int64 = 0
+    private var didFinishDownload = false
+
+    init(
+        expectedBytes: Int64,
+        onProgress: @escaping (Int64, Int64, TimeInterval) -> Void,
+        onCompletion: @escaping (SpeedTestDownloadOutcome) -> Void
+    ) {
+        self.expectedBytes = expectedBytes
+        self.onProgress = onProgress
+        self.onCompletion = onCompletion
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        downloadedBytes = totalBytesWritten
+        let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
+        onProgress(totalBytesWritten, total, Date().timeIntervalSince(startedAt))
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        didFinishDownload = true
+        if downloadedBytes == 0,
+           let size = try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+            downloadedBytes = Int64(size)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if let error = error as? URLError, error.code == .cancelled {
+            onCompletion(.cancelled)
+            return
+        }
+        if let error {
+            onCompletion(.failure(error.localizedDescription))
+            return
+        }
+        guard let response = task.response as? HTTPURLResponse,
+              (200..<300).contains(response.statusCode),
+              didFinishDownload,
+              downloadedBytes > 0 else {
+            let status = (task.response as? HTTPURLResponse)?.statusCode
+            onCompletion(.failure(status.map { "HTTP \($0)" } ?? "No download data received."))
+            return
+        }
+        onCompletion(.success(bytes: downloadedBytes, duration: Date().timeIntervalSince(startedAt)))
+    }
+}
+
 class SystemMonitorService: ObservableObject {
     static let shared = SystemMonitorService()
     private let metrics = SystemMetricsSampler()
@@ -71,6 +144,14 @@ class SystemMonitorService: ObservableObject {
         let cpu: Double // Percentage
         let memory: Double // GB
     }
+
+    struct ProcessSample: Equatable {
+        let pid: pid_t
+        let parentPID: pid_t
+        let cpu: Double
+        let residentGB: Double
+        let command: String
+    }
     
     @Published var topMemoryProcesses: [AppProcess] = []
     @Published var topCPUProcesses: [AppProcess] = []
@@ -79,6 +160,10 @@ class SystemMonitorService: ObservableObject {
     @Published var isTestingSpeed: Bool = false
     @Published var speedTestResult: Double = 0.0 // Mbps
     @Published var speedTestProgress: Double = 0.0
+    @Published private(set) var speedTestError: String?
+    private var speedTestSession: URLSession?
+    private var speedTestTask: URLSessionDownloadTask?
+    private var speedTestDelegate: SpeedTestDownloadDelegate?
     
     // WiFi Info
     @Published var wifiSSID: String = "Wi-Fi"
@@ -93,116 +178,86 @@ class SystemMonitorService: ObservableObject {
     
     // ... updateStats logic ...
     
-    private func fetchUserProcesses() {
-        // 1. Get User Apps from NSWorkspace (GUI Apps)
-        let runningApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-        
-        // 2. Scan ALL user processes to build a process tree
-        // ps -x -o pid,ppid,%cpu,rss,comm
+    static func parseProcessSnapshot(_ output: String) -> [pid_t: ProcessSample] {
+        var snapshot: [pid_t: ProcessSample] = [:]
+        for line in output.split(whereSeparator: \.isNewline) {
+            let fields = line.split(maxSplits: 4, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+            guard fields.count == 5,
+                  let pid = pid_t(fields[0]),
+                  let parentPID = pid_t(fields[1]),
+                  let cpu = Double(fields[2]),
+                  let rssKB = Double(fields[3]) else { continue }
+            let rawCommand = String(fields[4])
+            let command = URL(fileURLWithPath: rawCommand).lastPathComponent
+            snapshot[pid] = ProcessSample(
+                pid: pid,
+                parentPID: parentPID,
+                cpu: cpu,
+                residentGB: rssKB / 1024.0 / 1024.0,
+                command: command
+            )
+        }
+        return snapshot
+    }
+
+    private func readProcessSnapshot() -> [pid_t: ProcessSample] {
         let task = Process()
-        task.launchPath = "/bin/bash"
-        task.arguments = ["-c", "ps -x -o pid,ppid,%cpu,rss,comm | tail -n +2"]
-        
+        task.executableURL = URL(fileURLWithPath: "/bin/ps")
+        task.arguments = ["-x", "-o", "pid=,ppid=,%cpu=,rss=,comm="]
         let pipe = Pipe()
         task.standardOutput = pipe
-        
         do {
             try task.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let output = String(data: data, encoding: .utf8) {
-                // Parse all processes
-                struct ProcessInfo {
-                    let pid: Int32
-                    let ppid: Int32
-                    let cpu: Double
-                    let rss: Double // GB
-                    let name: String
-                }
-                
-                var allProcesses: [Int32: ProcessInfo] = [:]
-                var childrenMap: [Int32: [Int32]] = [:] // Parent -> [Children]
-                
-                let lines = output.components(separatedBy: "\n")
-                for line in lines {
-                    let parts = line.trimmingCharacters(in: .whitespaces).components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                    if parts.count >= 5,
-                       let pid = Int32(parts[0]),
-                       let ppid = Int32(parts[1]),
-                       let cpu = Double(parts[2]),
-                       let rssKB = Double(parts[3]) {
-                        
-                        // Extract name (rest of the line)
-                        let nameParts = parts.dropFirst(4)
-                        let fullPath = nameParts.joined(separator: " ")
-                        let name = URL(fileURLWithPath: fullPath).lastPathComponent
-                        
-                        let info = ProcessInfo(pid: pid, ppid: ppid, cpu: cpu, rss: rssKB / 1024.0 / 1024.0, name: name)
-                        allProcesses[pid] = info
-                        
-                        // Build tree
-                        childrenMap[ppid, default: []].append(pid)
-                    }
-                }
-                
-                // Helper to calculate total stats recursively
-                func getAggregatedStats(for pid: Int32, visited: inout Set<Int32>) -> (cpu: Double, mem: Double) {
-                    if visited.contains(pid) { return (0, 0) }
-                    visited.insert(pid)
-                    
-                    var totalCPU = 0.0
-                    var totalMem = 0.0
-                    
-                    if let process = allProcesses[pid] {
-                        totalCPU += process.cpu
-                        totalMem += process.rss
-                    }
-                    
-                    if let children = childrenMap[pid] {
-                        for child in children {
-                            let childStats = getAggregatedStats(for: child, visited: &visited)
-                            totalCPU += childStats.cpu
-                            totalMem += childStats.mem
-                        }
-                    }
-                    
-                    return (totalCPU, totalMem)
-                }
-                
-                // 3. Aggregate stats for each App
-                var appProcesses: [AppProcess] = []
-
-                
-                for app in runningApps {
-                    let pid = app.processIdentifier
-                    // Only process if valid and not already counted (though unlikely for main apps to duplicate)
-                    
-                    var visited = Set<Int32>() // Visited for this app's tree
-                    let stats = getAggregatedStats(for: pid, visited: &visited)
-                    
-                    // Add app stats
-                    appProcesses.append(AppProcess(
-                        id: pid,
-                        name: app.localizedName ?? "Unknown",
-                        icon: app.icon,
-                        cpu: stats.cpu,
-                        memory: stats.mem
-                    ))
-                    
-                    // Mark these PIDs as processed if we want to avoid double counting if we were scanning all processes.
-                    // But here we only care about the Apps list from NSWorkspace.
-                }
-                
-                // Sort and Update
-                let sortedByMem = appProcesses.sorted { $0.memory > $1.memory }.prefix(10)
-                let sortedByCPU = appProcesses.sorted { $0.cpu > $1.cpu }.prefix(10)
-                
-                DispatchQueue.main.async {
-                    self.topMemoryProcesses = Array(sortedByMem)
-                    self.topCPUProcesses = Array(sortedByCPU)
-                }
-            }
+            guard let output = String(data: data, encoding: .utf8) else { return [:] }
+            return Self.parseProcessSnapshot(output)
         } catch {
             print("User Process Scan Error: \(error)")
+            return [:]
+        }
+    }
+
+    private func refreshApplicationStats() {
+        let snapshot = readProcessSnapshot()
+        let runningApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        publishProcessRankings(snapshot: snapshot, runningApps: runningApps)
+        publishHighMemoryAlert(snapshot: snapshot, runningApps: runningApps)
+    }
+
+    private func publishProcessRankings(
+        snapshot: [pid_t: ProcessSample],
+        runningApps: [NSRunningApplication]
+    ) {
+        var children: [pid_t: [pid_t]] = [:]
+        for sample in snapshot.values { children[sample.parentPID, default: []].append(sample.pid) }
+
+        func aggregate(_ pid: pid_t, visited: inout Set<pid_t>) -> (cpu: Double, memory: Double) {
+            guard visited.insert(pid).inserted else { return (0, 0) }
+            var result = (cpu: snapshot[pid]?.cpu ?? 0, memory: snapshot[pid]?.residentGB ?? 0)
+            for child in children[pid, default: []] {
+                let childResult = aggregate(child, visited: &visited)
+                result.cpu += childResult.cpu
+                result.memory += childResult.memory
+            }
+            return result
+        }
+
+        let processes = runningApps.map { app -> AppProcess in
+            var visited = Set<pid_t>()
+            let totals = aggregate(app.processIdentifier, visited: &visited)
+            return AppProcess(
+                id: app.processIdentifier,
+                name: app.localizedName ?? "Unknown",
+                icon: app.icon,
+                cpu: totals.cpu,
+                memory: totals.memory
+            )
+        }
+        let memory = Array(processes.sorted { $0.memory > $1.memory }.prefix(10))
+        let cpu = Array(processes.sorted { $0.cpu > $1.cpu }.prefix(10))
+        DispatchQueue.main.async {
+            self.topMemoryProcesses = memory
+            self.topCPUProcesses = cpu
         }
     }
     
@@ -211,29 +266,77 @@ class SystemMonitorService: ObservableObject {
         isTestingSpeed = true
         speedTestResult = 0
         speedTestProgress = 0
-        
-        // Simple download test (download a 10MB file or similar)
-        // Using a reliable CDN test file (e.g., Cloudflare)
-        guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=10000000") else { return }
-        
-        let startTime = Date()
-        let task = URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                self?.isTestingSpeed = false
-                self?.speedTestProgress = 1.0
-                
-                if let data = data {
-                    let duration = Date().timeIntervalSince(startTime)
-                    let bits = Double(data.count) * 8
-                    let mbps = (bits / duration) / 1_000_000
-                    self?.speedTestResult = mbps
-                }
-            }
+        speedTestError = nil
+
+        let expectedBytes: Int64 = 10_000_000
+        guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=\(expectedBytes)") else {
+            finishSpeedTest(.failure("Invalid speed-test URL."))
+            return
         }
-        
-        // Fake Progress or delegate? simpler for now just wait.
-        // Or implement delegate for progress.
+
+        let delegate = SpeedTestDownloadDelegate(
+            expectedBytes: expectedBytes,
+            onProgress: { [weak self] bytes, total, duration in
+                DispatchQueue.main.async {
+                    guard let self, self.isTestingSpeed else { return }
+                    self.speedTestProgress = Self.speedTestProgress(bytes: bytes, expectedBytes: total)
+                    self.speedTestResult = Self.megabitsPerSecond(bytes: bytes, duration: duration)
+                }
+            },
+            onCompletion: { [weak self] outcome in
+                DispatchQueue.main.async { self?.finishSpeedTest(outcome) }
+            }
+        )
+        let delegateQueue = OperationQueue()
+        delegateQueue.maxConcurrentOperationCount = 1
+        delegateQueue.qualityOfService = .utility
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)
+        let task = session.downloadTask(with: url)
+        speedTestDelegate = delegate
+        speedTestSession = session
+        speedTestTask = task
         task.resume()
+    }
+
+    func cancelSpeedTest() {
+        guard isTestingSpeed else { return }
+        speedTestTask?.cancel()
+    }
+
+    static func megabitsPerSecond(bytes: Int64, duration: TimeInterval) -> Double {
+        guard bytes > 0, duration > 0 else { return 0 }
+        return (Double(bytes) * 8 / duration) / 1_000_000
+    }
+
+    static func speedTestProgress(bytes: Int64, expectedBytes: Int64) -> Double {
+        guard expectedBytes > 0 else { return 0 }
+        return min(1, max(0, Double(bytes) / Double(expectedBytes)))
+    }
+
+    private func finishSpeedTest(_ outcome: SpeedTestDownloadOutcome) {
+        switch outcome {
+        case let .success(bytes, duration):
+            speedTestResult = Self.megabitsPerSecond(bytes: bytes, duration: duration)
+            speedTestProgress = 1
+            speedTestError = nil
+        case let .failure(message):
+            speedTestResult = 0
+            speedTestProgress = 0
+            speedTestError = message
+        case .cancelled:
+            speedTestResult = 0
+            speedTestProgress = 0
+            speedTestError = nil
+        }
+        isTestingSpeed = false
+        speedTestTask = nil
+        speedTestDelegate = nil
+        speedTestSession?.finishTasksAndInvalidate()
+        speedTestSession = nil
     }
     
     // ... add fetchUserProcesses() to updateStats ...
@@ -247,6 +350,8 @@ class SystemMonitorService: ObservableObject {
 
     deinit {
         timer?.invalidate()
+        speedTestTask?.cancel()
+        speedTestSession?.invalidateAndCancel()
     }
     
     /// 从UserDefaults加载永久忽略的应用列表
@@ -324,8 +429,7 @@ class SystemMonitorService: ObservableObject {
         let shouldRefreshBatteryDetails = needsBattery && cycle.isMultiple(of: 30)
 
         if shouldRefreshApplications {
-            checkHighMemoryApps()
-            fetchUserProcesses()
+            refreshApplicationStats()
         }
         
         if needsOverview, let usage = metrics.cpuUsage() {
@@ -439,6 +543,15 @@ class SystemMonitorService: ObservableObject {
     }
 
     func checkHighMemoryApps() {
+        let snapshot = readProcessSnapshot()
+        let runningApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        publishHighMemoryAlert(snapshot: snapshot, runningApps: runningApps)
+    }
+
+    private func publishHighMemoryAlert(
+        snapshot: [pid_t: ProcessSample],
+        runningApps: [NSRunningApplication]
+    ) {
         // 检查是否在暂停期间
         if let snoozedUntil = snoozedUntil, Date() < snoozedUntil {
             return  // 暂停期间不检测
@@ -451,72 +564,28 @@ class SystemMonitorService: ObservableObject {
             }
             return
         }
-        // Use ps to get pid and rss
-        let task = Process()
-        task.launchPath = "/bin/bash"
-        task.arguments = ["-c", "ps -aceo pid,rss,comm"]
-        
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        
-        do {
-            try task.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let output = String(data: data, encoding: .utf8) {
-                let lines = output.components(separatedBy: "\n")
-                // Skip header (PID RSS COMM)
-                
-                var maxRSS: Double = 0
-                var maxPID: pid_t = 0
-                var maxName: String = ""
-                
-                for line in lines.dropFirst() {
-                    let parts = line.trimmingCharacters(in: .whitespaces).components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                    if parts.count >= 3 {
-                        if let pid = pid_t(parts[0]),
-                           let rssKB = Double(parts[1]) {
-                            
-                            guard let runningApp = NSRunningApplication(processIdentifier: pid),
-                                  runningApp.activationPolicy == .regular,
-                                  runningApp.bundleIdentifier != "com.apple.finder" else { continue }
-                            // Check ignore list and self
-                            if pid == ProcessInfo.processInfo.processIdentifier { continue }
-                            if ignoredPids.contains(pid) { continue }
-                            
-                            // 获取应用名称用于检查永久忽略列表
-                            let tempName = parts[2...].joined(separator: " ")
-                            var appName = tempName
-                            if let app = NSRunningApplication(processIdentifier: pid) {
-                                appName = app.localizedName ?? tempName
-                            }
-                            
-                            // 检查是否在永久忽略列表中
-                            if permanentlyIgnoredApps.contains(appName) {
-                                continue
-                            }
-                                                        
-                            let rssGB = rssKB / 1024.0 / 1024.0
-                            
-                            if rssGB > memoryThresholdGB && rssGB > maxRSS {
-                                maxRSS = rssGB
-                                maxPID = pid
-                                maxName = appName
-                            }
-                        }
-                    }
-                }
-                
-                let alert: HighMemoryApp? = maxRSS > 0
-                    ? HighMemoryApp(id: maxPID, name: maxName, usage: maxRSS,
-                                    icon: NSRunningApplication(processIdentifier: maxPID)?.icon)
-                    : nil
-                DispatchQueue.main.async {
-                    self.highMemoryApp = alert
-                    self.showHighMemoryAlert = alert != nil
-                }
+
+        let appsByPID = Dictionary(uniqueKeysWithValues: runningApps.map { ($0.processIdentifier, $0) })
+        var candidate: (sample: ProcessSample, app: NSRunningApplication, name: String)?
+        for sample in snapshot.values {
+            guard sample.residentGB > memoryThresholdGB,
+                  sample.pid != ProcessInfo.processInfo.processIdentifier,
+                  !ignoredPids.contains(sample.pid),
+                  let app = appsByPID[sample.pid],
+                  app.bundleIdentifier != "com.apple.finder" else { continue }
+            let name = app.localizedName ?? sample.command
+            guard !permanentlyIgnoredApps.contains(name) else { continue }
+            if candidate == nil || sample.residentGB > candidate!.sample.residentGB {
+                candidate = (sample, app, name)
             }
-        } catch {
-            print("Process Scan Error: \(error)")
+        }
+
+        let alert = candidate.map {
+            HighMemoryApp(id: $0.sample.pid, name: $0.name, usage: $0.sample.residentGB, icon: $0.app.icon)
+        }
+        DispatchQueue.main.async {
+            self.highMemoryApp = alert
+            self.showHighMemoryAlert = alert != nil
         }
     }
     

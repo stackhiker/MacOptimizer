@@ -284,12 +284,15 @@ struct MenuBarView: View {
 
             HStack {
                 Spacer()
-                Button(loc.text("测试速度", "Test Speed")) {
-                    systemMonitor.runSpeedTest()
+                Button(systemMonitor.isTestingSpeed ? loc.text("停止测速", "Stop Test") : loc.text("测试速度", "Test Speed")) {
+                    if systemMonitor.isTestingSpeed {
+                        systemMonitor.cancelSpeedTest()
+                    } else {
+                        systemMonitor.runSpeedTest()
+                    }
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 12, weight: .semibold))
-                .disabled(systemMonitor.isTestingSpeed)
             }
         }
     }
