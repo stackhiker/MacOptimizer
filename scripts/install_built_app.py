@@ -183,6 +183,11 @@ def install_app(source, target, work, run):
             raise RuntimeError("Installed application verification failed.")
         transaction.lifecycle("launch")
         return transaction
-    except BaseException:
-        transaction.rollback()
+    except BaseException as install_error:
+        try:
+            transaction.rollback()
+        except BaseException as rollback_error:
+            raise RuntimeError(
+                f"Installation failed: {install_error}; rollback failed: {rollback_error}"
+            ) from install_error
         raise

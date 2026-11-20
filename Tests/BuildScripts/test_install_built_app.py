@@ -278,6 +278,20 @@ class InstallationTransactionTests(unittest.TestCase):
         self.assertEqual(INSTALLER.identity(transaction.previous), self.old_identity)
         self.assertEqual((foreign / "Contents/MacOS/Fixture").read_bytes(), b"foreign")
 
+    def test_install_and_rollback_failures_are_both_reported(self):
+        class LaunchAndRollbackFailureRunner(FilesystemRunner):
+            def __call__(self, args, **kwargs):
+                values = [str(arg) for arg in args]
+                if Path(values[0]).name == "app_lifecycle" and values[1] == "quit" and self.failed_launch:
+                    raise subprocess.CalledProcessError(1, values, stderr="injected rollback failure")
+                return super().__call__(args, **kwargs)
+
+        runner = LaunchAndRollbackFailureRunner(failure="launch")
+        with self.assertRaisesRegex(RuntimeError, "Installation failed:.*rollback failed:"):
+            self.install(runner)
+        self.assertTrue(self.target.exists())
+        self.assertTrue(any(path.name.startswith(".MacOptimizer-previous-") for path in self.target.parent.iterdir()))
+
     def test_commit_rejects_replaced_previous_and_never_rolls_back_new_target(self):
         transaction = self.install(FilesystemRunner())
         saved = self.root / "SavedPrevious.app"
