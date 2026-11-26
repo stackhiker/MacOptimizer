@@ -14,6 +14,7 @@ struct FileExplorerView: View {
     @State private var showRenameDialog = false
     @State private var showDeleteConfirmation = false
     @State private var deletionError: String?
+    @State private var operationError: String?
     @State private var newItemName = ""
     @State private var selectedItem: ExplorerFileItem?
     @State private var pathInputText = ""
@@ -108,6 +109,17 @@ struct FileExplorerView: View {
             }
         } message: {
             Text(deletionError ?? "")
+        }
+        .alert(
+            loc.text("文件操作失败", "File Operation Failed"),
+            isPresented: Binding(
+                get: { operationError != nil },
+                set: { if !$0 { operationError = nil } }
+            )
+        ) {
+            Button(loc.text("好", "OK"), role: .cancel) { operationError = nil }
+        } message: {
+            Text(operationError ?? "")
         }
     }
     
@@ -444,7 +456,9 @@ struct FileExplorerView: View {
                         showNewFileDialog = false
                         newItemName = ""
                     } catch {
-                        service.error = error.localizedDescription
+                        showNewFolderDialog = false
+                        showNewFileDialog = false
+                        operationError = error.localizedDescription
                     }
                 }
                 .keyboardShortcut(.return)
@@ -472,7 +486,11 @@ struct FileExplorerView: View {
                 
                 Button(loc.text("确定", "OK")) {
                     if let item = selectedItem {
-                        try? service.renameItem(item, to: newItemName)
+                        do {
+                            try service.renameItem(item, to: newItemName)
+                        } catch {
+                            operationError = error.localizedDescription
+                        }
                     }
                     showRenameDialog = false
                     newItemName = ""

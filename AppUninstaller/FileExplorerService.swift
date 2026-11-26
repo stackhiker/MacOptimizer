@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import Darwin
 
 // MARK: - Models
 
@@ -63,14 +64,17 @@ class FileExplorerService: ObservableObject {
     
     private let fileManager = FileManager.default
     private let moveToTrash: (URL) throws -> Void
+    private let loadDirectory: (URL, Bool) throws -> [ExplorerFileItem]
+    private var navigationRequest = 0
     
     // 快捷访问位置
     let quickAccessItems: [QuickAccessItem]
     
     init(moveToTrash: @escaping (URL) throws -> Void = {
         try DeletionLogService.shared.trashItem(at: $0, category: "FileExplorer")
-    }) {
+    }, loadDirectory: @escaping (URL, Bool) throws -> [ExplorerFileItem] = FileExplorerService.listDirectory) {
         self.moveToTrash = moveToTrash
+        self.loadDirectory = loadDirectory
         let home = FileManager.default.homeDirectoryForCurrentUser
         currentPath = home
         
@@ -86,78 +90,75 @@ class FileExplorerService: ObservableObject {
         navigateTo(home, addToHistory: true)
     }
     
-    func navigateTo(_ url: URL, addToHistory: Bool = true) {
+    private static func listDirectory(at url: URL, showHidden: Bool) throws -> [ExplorerFileItem] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .isHiddenKey]
+        let contents = try FileManager.default.contentsOfDirectory(
+            at: url, includingPropertiesForKeys: Array(keys),
+            options: showHidden ? [] : [.skipsHiddenFiles]
+        )
+        let items = contents.compactMap { itemURL -> ExplorerFileItem? in
+            guard let values = try? itemURL.resourceValues(forKeys: keys) else { return nil }
+            return ExplorerFileItem(
+                url: itemURL, name: itemURL.lastPathComponent,
+                isDirectory: values.isDirectory ?? false,
+                size: Int64(values.fileSize ?? 0),
+                modificationDate: values.contentModificationDate,
+                creationDate: values.creationDate,
+                isHidden: values.isHidden ?? false
+            )
+        }
+        return items.sorted {
+            if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    func navigateTo(_ url: URL, addToHistory: Bool = true, historyPosition: Int? = nil) {
+        navigationRequest += 1
+        let request = navigationRequest
+        let showHidden = showHiddenFiles
+        let loadDirectory = loadDirectory
         isLoading = true
         error = nil
-        
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            
-            var loadedItems: [ExplorerFileItem] = []
-            
-            do {
-                let contents = try self.fileManager.contentsOfDirectory(
-                    at: url,
-                    includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .isHiddenKey],
-                    options: self.showHiddenFiles ? [] : [.skipsHiddenFiles]
-                )
-                
-                for itemURL in contents {
-                    let resourceValues = try itemURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .isHiddenKey])
-                    
-                    let item = ExplorerFileItem(
-                        url: itemURL,
-                        name: itemURL.lastPathComponent,
-                        isDirectory: resourceValues.isDirectory ?? false,
-                        size: Int64(resourceValues.fileSize ?? 0),
-                        modificationDate: resourceValues.contentModificationDate,
-                        creationDate: resourceValues.creationDate,
-                        isHidden: resourceValues.isHidden ?? false
-                    )
-                    loadedItems.append(item)
-                }
-                
-                // 排序：文件夹在前，然后按名称
-                loadedItems.sort { (a, b) in
-                    if a.isDirectory != b.isDirectory {
-                        return a.isDirectory
-                    }
-                    return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-                }
-                
-                DispatchQueue.main.async {
+            let result = Result { try loadDirectory(url, showHidden) }
+            DispatchQueue.main.async {
+                guard let self, self.navigationRequest == request else { return }
+                self.isLoading = false
+                switch result {
+                case .success(let loadedItems):
                     self.currentPath = url
                     self.items = loadedItems
-                    self.isLoading = false
-                    
-                    if addToHistory {
-                        // 清除前进历史
+                    if let historyPosition {
+                        self.historyIndex = historyPosition
+                    } else if addToHistory {
                         if self.historyIndex < self.navigationHistory.count - 1 {
                             self.navigationHistory.removeSubrange((self.historyIndex + 1)...)
                         }
                         self.navigationHistory.append(url)
                         self.historyIndex = self.navigationHistory.count - 1
                     }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.error = LocalizationManager.shared.text("无法访问此目录：\(error.localizedDescription)", "Cannot access this folder: \(error.localizedDescription)")
-                    self.isLoading = false
+                case .failure(let failure):
+                    self.error = LocalizationManager.shared.text(
+                        "无法访问此目录：\(failure.localizedDescription)",
+                        "Cannot access this folder: \(failure.localizedDescription)"
+                    )
                 }
             }
         }
     }
-    
+
     func goBack() {
         guard historyIndex > 0 else { return }
-        historyIndex -= 1
-        navigateTo(navigationHistory[historyIndex], addToHistory: false)
+        let position = historyIndex - 1
+        navigateTo(navigationHistory[position], addToHistory: false, historyPosition: position)
     }
-    
+
     func goForward() {
         guard historyIndex < navigationHistory.count - 1 else { return }
-        historyIndex += 1
-        navigateTo(navigationHistory[historyIndex], addToHistory: false)
+        let position = historyIndex + 1
+        navigateTo(navigationHistory[position], addToHistory: false, historyPosition: position)
     }
     
     func goUp() {
@@ -171,15 +172,27 @@ class FileExplorerService: ObservableObject {
     
     // MARK: - File Operations
     
+    private func validateName(_ name: String) throws {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+    }
+
     func createFolder(name: String) throws {
+        try validateName(name)
         let newFolderURL = currentPath.appendingPathComponent(name)
         try fileManager.createDirectory(at: newFolderURL, withIntermediateDirectories: false)
         refresh()
     }
-    
+
     func createFile(name: String) throws {
+        try validateName(name)
         let newFileURL = currentPath.appendingPathComponent(name)
-        fileManager.createFile(atPath: newFileURL.path, contents: nil)
+        let descriptor = open(newFileURL.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o666)
+        guard descriptor >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        close(descriptor)
         refresh()
     }
     
@@ -189,6 +202,8 @@ class FileExplorerService: ObservableObject {
     }
     
     func renameItem(_ item: ExplorerFileItem, to newName: String) throws {
+        try validateName(newName)
+        guard newName != item.name else { return }
         let newURL = item.url.deletingLastPathComponent().appendingPathComponent(newName)
         try fileManager.moveItem(at: item.url, to: newURL)
         refresh()
