@@ -4,6 +4,28 @@ import XCTest
 @testable import AppUninstaller
 
 final class SmartCleanerResponsivenessTests: XCTestCase {
+    func testPhotoAspectIndexKeepsOriginalCandidateOrderAndBoundaryBuckets() {
+        let buckets = [20, 70, 22, 21, 19, 80, 18]
+        let index = SmartPhotoAspectIndex(buckets)
+        XCTAssertEqual(index.candidates(after: 0), [2, 3, 4, 6])
+        XCTAssertEqual(index.candidates(after: 2), [3])
+        XCTAssertTrue(index.candidates(after: 5).isEmpty)
+        XCTAssertTrue(index.candidates(after: 7).isEmpty)
+
+        let edges = SmartPhotoAspectIndex([Int.min, Int.min + 2, Int.max])
+        XCTAssertEqual(edges.candidates(after: 0), [1])
+        XCTAssertTrue(edges.candidates(after: 1).isEmpty)
+    }
+
+    func testPhotoAspectIndexMatchesLinearFilter() {
+        let buckets = (0..<1_000).map { ($0 * 37) % 140 }
+        let index = SmartPhotoAspectIndex(buckets)
+        for i in buckets.indices {
+            let expected = buckets.indices.filter { $0 > i && abs(buckets[i] - buckets[$0]) <= 2 }
+            XCTAssertEqual(index.candidates(after: i), expected)
+        }
+    }
+
     private func item(_ path: String, size: Int64 = 10, selected: Bool = true) -> CleanerFileItem {
         CleanerFileItem(
             url: URL(fileURLWithPath: "/private/tmp/smart-cleaner-display-fixture/" + path),

@@ -465,6 +465,33 @@ private struct SmartPhotoFeature: @unchecked Sendable {
     let fingerprint: VNFeaturePrintObservation
 }
 
+/// Only compare photos whose aspect ratios could pass the similarity gate.
+struct SmartPhotoAspectIndex {
+    private let indicesByBucket: [Int: [Int]]
+    private let buckets: [Int]
+
+    init(_ buckets: [Int]) {
+        self.buckets = buckets
+        var indices: [Int: [Int]] = [:]
+        for (index, bucket) in buckets.enumerated() {
+            indices[bucket, default: []].append(index)
+        }
+        indicesByBucket = indices
+    }
+
+    func candidates(after index: Int) -> [Int] {
+        guard buckets.indices.contains(index) else { return [] }
+        let bucket = buckets[index]
+        var result: [Int] = []
+        for offset in -2...2 {
+            let (neighbor, overflow) = bucket.addingReportingOverflow(offset)
+            guard !overflow else { continue }
+            result.append(contentsOf: (indicesByBucket[neighbor] ?? []).drop(while: { $0 <= index }))
+        }
+        return result.sorted()
+    }
+}
+
 // MARK: - 智能清理服务
 class SmartCleanerService: ObservableObject {
 
@@ -560,7 +587,17 @@ class SmartCleanerService: ObservableObject {
     @Published var scanProgress: Double = 0
     @Published var currentScanPath: String = ""
     @Published var currentCategory: CleanerCategory = .systemJunk
-    
+    @Published private(set) var scanStartedAt: Date?
+    @Published private(set) var scanStageDurations: [CleanerCategory: TimeInterval] = [:]
+
+    @MainActor
+    private func recordScanStage(_ category: CleanerCategory, startedAt: TimeInterval) {
+        guard !shouldStopScanning && !Task.isCancelled else { return }
+        let duration = ProcessInfo.processInfo.systemUptime - startedAt
+        scanStageDurations[category] = duration
+        NSLog("Smart scan %@: %.2f s", category.englishName, duration)
+    }
+
     // Global progress range for sub-scans
     private var progressRange: (start: Double, end: Double) = (0.0, 1.0)
     
@@ -654,6 +691,7 @@ class SmartCleanerService: ObservableObject {
             guard !isCleaning && !Task.isCancelled else { return (false, false) }
             activeScanID = id
             shouldStopScanning = false
+            scanStartedAt = Date()
             isScanning = true
             return (true, true)
         }
@@ -2358,6 +2396,7 @@ class SmartCleanerService: ObservableObject {
         let photos = await buildPhotoFeatures(candidates)
         
         // 比较相似度
+        let aspectCandidates = SmartPhotoAspectIndex(photos.map(\.aspectBucket))
         var similarGroups: [String: [CleanerFileItem]] = [:]
         var matched: Set<URL> = []
         
@@ -2381,12 +2420,9 @@ class SmartCleanerService: ObservableObject {
                 groupId: photos[i].url.path
             ))
             
-            for j in (i+1)..<photos.count {
+            for j in aspectCandidates.candidates(after: i) {
                 if shouldStopScanning || Task.isCancelled { break }
                 guard !matched.contains(photos[j].url) else { continue }
-                // Photos with materially different aspect ratios cannot be
-                // visual duplicates. This removes most O(n²) comparisons.
-                guard abs(photos[i].aspectBucket - photos[j].aspectBucket) <= 2 else { continue }
                 
                 var distance: Float = 0
                 try? photos[i].fingerprint.computeDistance(&distance, to: photos[j].fingerprint)
@@ -2960,12 +2996,15 @@ class SmartCleanerService: ObservableObject {
         // 重置停止标志和已扫描分类
         await MainActor.run { 
             scannedCategories = []
+            scanStageDurations = [:]
+            scanStartedAt = Date()
             scanProgress = 0.0
             isScanning = true
             isCleaning = false
             totalCleanedSize = 0
         }
         
+        var stageStartedAt = ProcessInfo.processInfo.systemUptime
         // --- 1. 系统垃圾 (仅缓存和日志) ---
         await MainActor.run { 
             currentCategory = .systemJunk
@@ -2973,9 +3012,11 @@ class SmartCleanerService: ObservableObject {
             progressRange = (0.0, 0.125)
         }
         await scanSystemJunk()
-        
-        await MainActor.run { _ = scannedCategories.insert(.systemJunk); scanProgress = 0.125 }
         if shouldStopScanning || Task.isCancelled { return }
+        recordScanStage(.systemJunk, startedAt: stageStartedAt)
+        scannedCategories.insert(.systemJunk)
+        scanProgress = 0.125
+        stageStartedAt = ProcessInfo.processInfo.systemUptime
         
         // --- 2. 重复文件 ---
         await MainActor.run { 
@@ -2984,8 +3025,11 @@ class SmartCleanerService: ObservableObject {
             progressRange = (0.125, 0.25)
         }
         await scanDuplicates()
-        await MainActor.run { _ = scannedCategories.insert(.duplicates); scanProgress = 0.25 }
         if shouldStopScanning || Task.isCancelled { return }
+        recordScanStage(.duplicates, startedAt: stageStartedAt)
+        scannedCategories.insert(.duplicates)
+        scanProgress = 0.25
+        stageStartedAt = ProcessInfo.processInfo.systemUptime
         
         // --- 3. 相似照片 ---
         await MainActor.run { 
@@ -2994,8 +3038,11 @@ class SmartCleanerService: ObservableObject {
             progressRange = (0.25, 0.375)
         }
         await scanSimilarPhotos()
-        await MainActor.run { _ = scannedCategories.insert(.similarPhotos); scanProgress = 0.375 }
         if shouldStopScanning || Task.isCancelled { return }
+        recordScanStage(.similarPhotos, startedAt: stageStartedAt)
+        scannedCategories.insert(.similarPhotos)
+        scanProgress = 0.375
+        stageStartedAt = ProcessInfo.processInfo.systemUptime
         
         // --- 4. 大文件 ---
         await MainActor.run { 
@@ -3004,8 +3051,11 @@ class SmartCleanerService: ObservableObject {
             progressRange = (0.375, 0.5)
         }
         await scanLargeFiles()
-        await MainActor.run { _ = scannedCategories.insert(.largeFiles); scanProgress = 0.5 }
         if shouldStopScanning || Task.isCancelled { return }
+        recordScanStage(.largeFiles, startedAt: stageStartedAt)
+        scannedCategories.insert(.largeFiles)
+        scanProgress = 0.5
+        stageStartedAt = ProcessInfo.processInfo.systemUptime
         
         // --- 5. 病毒扫描 ---
         await MainActor.run { 
@@ -3015,12 +3065,12 @@ class SmartCleanerService: ObservableObject {
             // Malware scanner doesn't report progress yet, so it bars 0.5-0.625
         }
         await malwareScanner.scan(shouldCancel: { self.shouldStopScanning || Task.isCancelled })
-        await MainActor.run { 
-            self.virusThreats = self.malwareScanner.threats
-            _ = scannedCategories.insert(.virus)
-            scanProgress = 0.625
-        }
         if shouldStopScanning || Task.isCancelled { return }
+        self.virusThreats = malwareScanner.threats
+        recordScanStage(.virus, startedAt: stageStartedAt)
+        scannedCategories.insert(.virus)
+        scanProgress = 0.625
+        stageStartedAt = ProcessInfo.processInfo.systemUptime
         
         // --- 6. 启动项扫描 ---
         await MainActor.run { 
@@ -3029,12 +3079,12 @@ class SmartCleanerService: ObservableObject {
             progressRange = (0.625, 0.75)
         }
         await systemOptimizer.scanLaunchAgents()
-        await MainActor.run { 
-            self.startupItems = self.systemOptimizer.launchAgents.filter { $0.isEnabled }
-            _ = scannedCategories.insert(.startupItems)
-            scanProgress = 0.75
-        }
         if shouldStopScanning || Task.isCancelled { return }
+        startupItems = systemOptimizer.launchAgents.filter { $0.isEnabled }
+        recordScanStage(.startupItems, startedAt: stageStartedAt)
+        scannedCategories.insert(.startupItems)
+        scanProgress = 0.75
+        stageStartedAt = ProcessInfo.processInfo.systemUptime
         
         // --- 7. 性能优化 (查找高内存应用) ---
         await MainActor.run { 
@@ -3042,11 +3092,11 @@ class SmartCleanerService: ObservableObject {
              progressRange = (0.75, 0.875)
         }
         await scanPerformanceApps()
-        await MainActor.run {
-            _ = scannedCategories.insert(.performanceApps)
-            scanProgress = 0.875
-        }
         if shouldStopScanning || Task.isCancelled { return }
+        recordScanStage(.performanceApps, startedAt: stageStartedAt)
+        scannedCategories.insert(.performanceApps)
+        scanProgress = 0.875
+        stageStartedAt = ProcessInfo.processInfo.systemUptime
         
         // --- 8. 应用更新检查 ---
         await MainActor.run { 
@@ -3055,13 +3105,12 @@ class SmartCleanerService: ObservableObject {
             progressRange = (0.875, 1.0)
         }
         await updateChecker.checkForUpdates()
-        await MainActor.run { 
-            self.hasAppUpdates = self.updateChecker.hasUpdate
-            _ = scannedCategories.insert(.appUpdates)
-            scanProgress = 1.0 // Ensure finish
-            progressRange = (0.0, 1.0) // Reset range
-        }
         if shouldStopScanning || Task.isCancelled { return }
+        hasAppUpdates = updateChecker.hasUpdate
+        recordScanStage(.appUpdates, startedAt: stageStartedAt)
+        scannedCategories.insert(.appUpdates)
+        scanProgress = 1.0
+        progressRange = (0.0, 1.0)
 
         
         // 扫描结束

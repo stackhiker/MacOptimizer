@@ -228,12 +228,19 @@ struct SmartCleanerReplicaView: View {
                 .font(.system(size: 25, weight: .bold))
                 .foregroundColor(.white.opacity(0.96))
 
-            Text(isCleaning
-                 ? localized("稍等片刻。马上就好。", "Just a moment. This will be quick.")
-                 : localized("稍等片刻。我们都希望它易如反掌。", "Just a moment. We all want this to be effortless."))
-                .font(.system(size: 13, weight: .regular))
-                .foregroundColor(.white.opacity(0.48))
+            if !isCleaning, let startedAt = service.scanStartedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text("\(localized("正在扫描", "Scanning"))：\(localized(service.currentCategory.rawValue, service.currentCategory.englishName)) · \(localized("已用时", "Elapsed")) \(Int(max(0, context.date.timeIntervalSince(startedAt))))s")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundColor(.white.opacity(0.65))
+                }
                 .padding(.top, 8)
+            } else {
+                Text(localized("稍等片刻。马上就好。", "Just a moment. This will be quick."))
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundColor(.white.opacity(0.48))
+                    .padding(.top, 8)
+            }
 
             Spacer().frame(height: 47)
 
