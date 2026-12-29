@@ -11,6 +11,8 @@ struct SmartCleanerReplicaView: View {
     @ObservedObject private var loc = LocalizationManager.shared
 
     @State private var showDetailSheet = false
+    @State private var showOptions = false
+    @State private var showScanReview = false
     @State private var detailCategory: CleanerCategory?
     @State private var showCleanConfirmation = false
     @State private var cleaningFinished = false
@@ -32,7 +34,7 @@ struct SmartCleanerReplicaView: View {
     }
 
     private var hasResults: Bool {
-        service.hasJunkResults ||
+        service.scanWasStopped || !service.scannedCategories.isEmpty || service.hasJunkResults ||
         !service.duplicateGroups.isEmpty ||
         !service.similarPhotoGroups.isEmpty ||
         !service.largeFiles.isEmpty ||
@@ -48,13 +50,24 @@ struct SmartCleanerReplicaView: View {
         service.sizeFor(category: .systemJunk)
     }
 
-    private var totalScannedSize: Int64 {
-        cleanupSize + service.sizeFor(category: .virus)
+    private var cleanupFinishedScanning: Bool {
+        service.scannedCategories.contains(.systemJunk)
     }
 
-    private var cleanupFinishedScanning: Bool {
-        [.systemJunk, .duplicates, .similarPhotos, .largeFiles]
-            .allSatisfy(service.scannedCategories.contains)
+    private var canReview: Bool {
+        cleanupFinishedScanning || SmartCleanerService.fileChecks.contains(where: service.scannedCategories.contains)
+    }
+
+    private var routineFinished: Bool {
+        SmartCleanerService.routineChecks.allSatisfy(service.scannedCategories.contains)
+    }
+
+    private var resultSummary: String {
+        if !routineFinished { return localized("本轮检查未完成，未检查项已标出。", "This scan is incomplete. Unchecked items are marked.") }
+        if service.skippedCategories.contains(.duplicates) { return localized("日常检查已完成，已跳过重复文件。", "Routine checks complete. Duplicates skipped.") }
+        let count = SmartCleanerService.fileChecks.filter(service.scannedCategories.contains).count
+        if count == 0 { return localized("日常检查已完成。需要查找重复文件、相似照片或大文件时，可单独分析。", "Routine checks complete. File analysis is available separately.") }
+        return localized("日常检查已完成，已分析文件类别 ", "Routine checks complete. File checks finished ") + "\(count) / 3"
     }
 
     private var protectionFinishedScanning: Bool {
@@ -63,6 +76,7 @@ struct SmartCleanerReplicaView: View {
 
     private var speedFinishedScanning: Bool {
         service.scannedCategories.contains(.startupItems) &&
+        service.scannedCategories.contains(.performanceApps) &&
         service.scannedCategories.contains(.appUpdates)
     }
 
@@ -113,6 +127,10 @@ struct SmartCleanerReplicaView: View {
             .animation(.easeOut(duration: 0.16), value: showDetailSheet)
         }
         .onAppear { OperationTrackingBridge.shared.attachSmart(service) }
+        .sheet(isPresented: $showOptions) {
+            SmartScanOptionsSheet(service: service, canRunNow: state == .results)
+        }
+        .sheet(isPresented: $showScanReview) { SmartScanReviewSheet(service: service) }
         .sheet(isPresented: $showCleanConfirmation) {
             SmartCleanerRunReviewSheet(service: service, loc: loc) {
                 Task {
@@ -186,6 +204,10 @@ struct SmartCleanerReplicaView: View {
                     }
 
                     Spacer()
+                    if state == .scanning && canReview {
+                        Button(localized("查看已有结果", "Review results")) { showScanReview = true }
+                            .buttonStyle(.bordered)
+                    }
                 }
             }
             .frame(height: 52)
@@ -197,10 +219,10 @@ struct SmartCleanerReplicaView: View {
 
     private func initialPage(height: CGFloat) -> some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: max(65, height * 0.10))
+            Spacer().frame(height: max(42, height * 0.07))
 
             resourceImage("welcome")
-                .frame(width: 565, height: min(310, height * 0.49))
+                .frame(width: 565, height: min(290, height * 0.43))
 
             Spacer().frame(height: 25)
 
@@ -208,43 +230,45 @@ struct SmartCleanerReplicaView: View {
                 .font(.system(size: 35, weight: .regular))
                 .foregroundColor(.white.opacity(0.96))
 
-            Text(localized("开始全面、仔细扫描您的 Mac。", "Start a comprehensive, careful scan of your Mac."))
+            Text(service.optionalChecks.isEmpty
+                 ? localized("日常检查涵盖清理、保护和性能。文件分析可选。", "Routine cleanup, protection and performance checks. File analysis is optional.")
+                 : localized("日常检查后分析 ", "After routine checks, analyze ") + SmartCleanerService.fileChecks
+                    .filter(service.optionalChecks.contains).map { $0.localizedName(for: loc.currentLanguage) }.joined(separator: " · "))
                 .font(.system(size: 14, weight: .regular))
                 .foregroundColor(.white.opacity(0.66))
                 .padding(.top, 11)
 
-            Spacer(minLength: 112)
+            Button { showOptions = true } label: {
+                Label(localized("扫描选项", "Scan options"), systemImage: "slider.horizontal.3")
+            }
+            .buttonStyle(.bordered).padding(.top, 12)
+
+            Spacer(minLength: 126)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func scanPage(isCleaning: Bool) -> some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 81)
+            Spacer().frame(height: 59)
 
             Text(isCleaning
-                 ? localized("正在运行任务...", "Running tasks...")
-                 : localized("正在查看它...", "Checking it..."))
+                 ? localized("正在运行任务…", "Running tasks…")
+                 : localized("正在扫描", "Scanning"))
                 .font(.system(size: 25, weight: .bold))
                 .foregroundColor(.white.opacity(0.96))
 
-            if !isCleaning, let startedAt = service.scanStartedAt {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text("\(localized("正在扫描", "Scanning"))：\(localized(service.currentCategory.rawValue, service.currentCategory.englishName)) · \(localized("已用时", "Elapsed")) \(Int(max(0, context.date.timeIntervalSince(startedAt))))s")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundColor(.white.opacity(0.65))
-                }
-                .padding(.top, 8)
+            if !isCleaning {
+                SmartScanProgressLabel(service: service)
+                    .frame(height: 54)
             } else {
-                Text(localized("稍等片刻。马上就好。", "Just a moment. This will be quick."))
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundColor(.white.opacity(0.48))
-                    .padding(.top, 8)
+                Text(service.cleaningCurrentCategory?.localizedName(for: loc.currentLanguage) ?? "")
+                    .font(.system(size: 13)).frame(height: 54)
             }
 
-            Spacer().frame(height: 47)
+            Spacer().frame(height: 12)
 
-            HStack(alignment: .top, spacing: 95) {
+            HStack(alignment: .top, spacing: 64) {
                 replicaColumn(
                     kind: .cleanup,
                     status: cleanupStatus(isCleaning: isCleaning),
@@ -269,43 +293,40 @@ struct SmartCleanerReplicaView: View {
 
     private var resultsPage: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 81)
+            Spacer().frame(height: 59)
 
-            Text(localized("好了，我发现的内容都在这里。", "Okay, here's what I found."))
+            Text(service.scanWasStopped ? localized("扫描已停止", "Scan stopped") : localized("扫描结果", "Scan results"))
                 .font(.system(size: 25, weight: .bold))
                 .foregroundColor(.white.opacity(0.96))
-
-            Text(localized(
-                "保持您的 Mac 干净、安全、性能优化的所有任务正在等候。立即运行！",
-                "Everything needed to keep your Mac clean, safe, and optimized is ready. Run it now!"
-            ))
-                .font(.system(size: 13, weight: .regular))
-                .foregroundColor(.white.opacity(0.48))
+            Text(resultSummary)
+                .font(.system(size: 13)).foregroundColor(.white.opacity(0.75))
                 .padding(.top, 8)
+            HStack(spacing: 20) {
+                if canReview {
+                    Button(localized("查看扫描结果", "Review results")) { showScanReview = true }
+                }
+                Button(localized("单独分析文件…", "Analyze files…")) { showOptions = true }
+                Button(localized("查看废纸篓…", "Review Trash…")) { selectedModule = .trash }
+            }
+            .buttonStyle(.bordered)
+            .padding(.top, 10)
+            Spacer().frame(height: 8)
 
-            Button(localized("查看废纸篓…", "Review Trash…")) { selectedModule = .trash }
-                .buttonStyle(.plain)
-                .foregroundColor(.cyan)
-                .font(.system(size: 11))
-                .padding(.top, 10)
-
-            Spacer().frame(height: 26)
-
-            HStack(alignment: .top, spacing: 95) {
+            HStack(alignment: .top, spacing: 64) {
                 replicaColumn(
                     kind: .cleanup,
-                    status: .complete,
-                    result: cleanupSize > 0 ? .cleanup(cleanupSize) : .good
+                    status: cleanupFinishedScanning ? .complete : .pending,
+                    result: !cleanupFinishedScanning ? .unchecked : (service.hasJunkResults ? .cleanup(cleanupSize) : .good)
                 )
                 replicaColumn(
                     kind: .protection,
-                    status: .complete,
-                    result: service.virusThreats.isEmpty ? .good : .threats(service.virusThreats.count)
+                    status: protectionFinishedScanning ? .complete : .pending,
+                    result: !protectionFinishedScanning ? .unchecked : (service.virusThreats.isEmpty ? .good : .threats(service.virusThreats.count))
                 )
                 replicaColumn(
                     kind: .speed,
-                    status: .complete,
-                    result: .tasks(service.startupItems.count)
+                    status: speedFinishedScanning ? .complete : .pending,
+                    result: speedFinishedScanning ? .tasks(service.startupItems.count) : .unchecked
                 )
             }
 
@@ -316,9 +337,11 @@ struct SmartCleanerReplicaView: View {
 
     private var finishedPage: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 81)
+            Spacer().frame(height: 59)
 
-            Text(localized("任务已完成", "Tasks Complete"))
+            Text(service.cleanupFailedCount > 0
+                 ? localized("部分任务未完成", "Some tasks did not finish")
+                 : localized("任务已完成", "Tasks Complete"))
                 .font(.system(size: 25, weight: .bold))
                 .foregroundColor(.white.opacity(0.96))
 
@@ -329,10 +352,10 @@ struct SmartCleanerReplicaView: View {
 
             Spacer().frame(height: 47)
 
-            HStack(alignment: .top, spacing: 95) {
+            HStack(alignment: .top, spacing: 64) {
                 replicaColumn(kind: .cleanup, status: .complete, result: .cleanup(service.totalMovedToTrashSize))
-                replicaColumn(kind: .protection, status: .complete, result: .none)
-                replicaColumn(kind: .speed, status: .complete, result: .none)
+                replicaColumn(kind: .protection, status: protectionFinishedScanning ? .complete : .pending, result: .none)
+                replicaColumn(kind: .speed, status: speedFinishedScanning ? .complete : .pending, result: .none)
             }
 
             if let change = service.observedDiskSpaceChange {
@@ -363,7 +386,7 @@ struct SmartCleanerReplicaView: View {
         var imageSize: CGSize {
             switch self {
             case .cleanup: return CGSize(width: 178, height: 178)
-            case .protection: return CGSize(width: 270, height: 270)
+            case .protection: return CGSize(width: 225, height: 225)
             case .speed: return CGSize(width: 180, height: 180)
             }
         }
@@ -371,7 +394,7 @@ struct SmartCleanerReplicaView: View {
         var imageYOffset: CGFloat {
             switch self {
             case .cleanup: return 0
-            case .protection: return -10
+            case .protection: return -3
             case .speed: return -5
             }
         }
@@ -390,7 +413,7 @@ struct SmartCleanerReplicaView: View {
     }
 
     private enum ColumnResult {
-        case none, cleanup(Int64), good, threats(Int), tasks(Int)
+        case none, unchecked, cleanup(Int64), good, threats(Int), tasks(Int)
     }
 
     private func replicaColumn(kind: ColumnKind, status: ColumnStatus, result: ColumnResult) -> some View {
@@ -402,7 +425,7 @@ struct SmartCleanerReplicaView: View {
                 .frame(width: displaySize.width, height: displaySize.height)
                 .offset(y: kind.imageYOffset + (showsResult ? resultImageYOffset(kind) : 0))
                 .modifier(ReplicaIconMotion(kind: kind, active: status == .active))
-                .frame(height: showsResult ? 201 : 230)
+                .frame(height: showsResult ? 177 : 207)
 
             HStack(spacing: 6) {
                 if status == .complete {
@@ -444,7 +467,7 @@ struct SmartCleanerReplicaView: View {
         guard showsResult else { return kind.imageSize }
         switch kind {
         case .cleanup: return CGSize(width: 142, height: 142)
-        case .protection: return CGSize(width: 172, height: 172)
+        case .protection: return CGSize(width: 158, height: 158)
         case .speed: return CGSize(width: 145, height: 145)
         }
     }
@@ -468,10 +491,6 @@ struct SmartCleanerReplicaView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(width: 185)
-                } else {
-                    Text(columnWaitingText(kind))
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.34))
                 }
             }
         case .cleanup(let size):
@@ -511,6 +530,9 @@ struct SmartCleanerReplicaView: View {
                 }
                 .buttonStyle(.plain)
             }
+        case .unchecked:
+            Text(localized("未检查", "Not checked"))
+                .font(.headline).foregroundStyle(.white.opacity(0.68))
         case .good:
             VStack(spacing: 7) {
                 Text(localized("好", "Good"))
@@ -555,7 +577,8 @@ struct SmartCleanerReplicaView: View {
                         service.stopScanning()
                     }
                 } accessory: {
-                    Text(ByteCountFormatter.string(fromByteCount: totalScannedSize, countStyle: .file))
+                    Text(localized("已检查 ", "Checked ") + "\(service.scannedCategories.count)" + localized(" 项", " checks"))
+                        .monospacedDigit()
                         .font(.system(size: 17, weight: .light))
                         .foregroundColor(.white.opacity(0.72))
                 }
@@ -587,7 +610,8 @@ struct SmartCleanerReplicaView: View {
                 title: title,
                 gradient: orbGradient(style),
                 glowColor: orbGlow(style),
-                ringColor: orbRing(style)
+                ringColor: orbRing(style),
+                progress: state == .scanning ? service.scanProgress : nil
             )
         }
         .buttonStyle(.plain)
@@ -623,9 +647,13 @@ struct SmartCleanerReplicaView: View {
     private func columnDescription(_ kind: ColumnKind, status: ColumnStatus) -> String {
         if state == .finished {
             switch kind {
-            case .cleanup: return localized("不需要的垃圾已移除", "Unneeded junk removed")
-            case .protection: return localized("潜在问题已解决", "Potential issues resolved")
-            case .speed: return localized("Mac 的性能达到极致", "Your Mac is performing at its best")
+            case .cleanup: return localized("已移至废纸篓", "Moved to Trash")
+            case .protection: return protectionFinishedScanning
+                    ? localized("已处理可疑项 ", "Items handled ") + String(service.totalResolvedThreats)
+                    : localized("未检查", "Not checked")
+            case .speed: return speedFinishedScanning
+                    ? localized("已处理任务 ", "Tasks handled ") + String(service.totalOptimizedItems)
+                    : localized("未检查", "Not checked")
             }
         }
 
@@ -648,9 +676,14 @@ struct SmartCleanerReplicaView: View {
             }
         }
 
+        if state == .results && status == .pending { return localized("本轮检查未完成", "Incomplete") }
+        if state == .scanning && status == .complete { return localized("检查完成", "Check complete") }
+        if state == .scanning && status == .pending { return localized("等待检查", "Pending") }
         if state == .scanning && status != .complete {
             switch kind {
-            case .cleanup: return localized("正在查找不需要的文件...", "Finding unwanted files...")
+            case .cleanup: return service.currentCategory == .systemJunk
+                    ? localized("正在检查缓存与日志", "Checking caches and logs")
+                    : localized("正在分析文件", "Analyzing files")
             case .protection: return localized("正在确定潜在威胁...", "Determining potential threats...")
             case .speed: return localized("定义合适的任务...", "Defining suitable tasks...")
             }
@@ -661,11 +694,6 @@ struct SmartCleanerReplicaView: View {
         case .protection: return localized("消除潜在威胁", "Eliminate potential threats")
         case .speed: return localized("提升系统性能", "Improve system performance")
         }
-    }
-
-    private func columnWaitingText(_ kind: ColumnKind) -> String {
-        guard kind != .cleanup else { return "" }
-        return localized("正在等待...", "Waiting...")
     }
 
     private func columnIsActive(_ kind: ColumnKind) -> Bool {
@@ -716,8 +744,7 @@ struct SmartCleanerReplicaView: View {
 
     private func resourceImage(_ name: String) -> some View {
         Group {
-            if let url = Bundle.main.url(forResource: name, withExtension: "png"),
-               let image = NSImage(contentsOf: url) {
+            if let image = ScanArtwork.image(name) {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)

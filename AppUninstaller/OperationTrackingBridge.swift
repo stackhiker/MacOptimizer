@@ -14,11 +14,13 @@ final class OperationTrackingBridge {
     func attachSmart(_ service: SmartCleanerService) {
         watch(service, name: "smart-scan", title: text("智能扫描", "Smart Scan"),
             active: service.$isScanning.eraseToAnyPublisher(), progress: service.$scanProgress.eraseToAnyPublisher(),
-            cancel: { [weak service] in service?.stopScanning() })
+            cancel: { [weak service] in service?.stopScanning() },
+            stopped: { [weak service] in service?.scanWasStopped == true })
         watch(service, name: "smart-clean", title: text("智能清理", "Smart Cleanup"),
             active: service.$isCleaning.eraseToAnyPublisher(),
             cancel: { [weak service] in service?.stopCleaning() },
-            stopped: { [weak service] in service?.cleaningWasStopped == true })
+            stopped: { [weak service] in service?.cleaningWasStopped == true },
+            failed: { [weak service] in (service?.cleanupFailedCount ?? 0) > 0 })
     }
 
     func attachJunk(_ service: JunkCleaner) {
@@ -59,10 +61,13 @@ final class OperationTrackingBridge {
         watch(service, name: "large-scan", title: text("大型文件扫描", "Large File Scan"),
             active: service.$isScanning.eraseToAnyPublisher(),
             cancel: { [weak service] in service?.stopScan() },
-            stopped: { [weak service] in service?.isStopped == true })
+            stopped: { [weak service] in service?.isStopped == true },
+            failed: { [weak service] in service?.scanError != nil || service?.isPartial == true })
         watch(service, name: "large-clean", title: text("大型文件清理", "Large File Cleanup"),
             active: service.$isCleaning.eraseToAnyPublisher(), progress: service.$cleaningProgress.eraseToAnyPublisher(),
-            cancel: { [weak service] in service?.stopCleaning() })
+            cancel: { [weak service] in service?.stopCleaning() },
+            stopped: { [weak service] in service?.lastDeletionResult?.wasStopped == true },
+            failed: { [weak service] in (service?.lastDeletionResult?.failedCount ?? 0) > 0 })
     }
 
     func attachDeep(_ service: DeepCleanScanner, cancelCleanup: @escaping () -> Void) {

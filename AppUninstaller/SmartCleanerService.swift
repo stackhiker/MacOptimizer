@@ -451,7 +451,7 @@ private struct SmartJunkFileSnapshot: Sendable {
     let path: String
 }
 
-private struct SmartPhotoCandidate: Sendable {
+struct SmartPhotoCandidate: Sendable {
     let url: URL
     let size: Int64
 }
@@ -575,6 +575,7 @@ class SmartCleanerService: ObservableObject {
     @Published var totalMovedToTrashSize: Int64 = 0
     @Published var observedDiskSpaceChange: Int64?
     @Published private(set) var lastFailedCleanupFiles: [CleanerFileItem] = []
+    private(set) var cleanupFailedCount = 0
     @Published var totalResolvedThreats: Int = 0
     @Published var totalOptimizedItems: Int = 0
     
@@ -588,6 +589,40 @@ class SmartCleanerService: ObservableObject {
     @Published var currentScanPath: String = ""
     @Published var currentCategory: CleanerCategory = .systemJunk
     @Published private(set) var scanStartedAt: Date?
+    @Published private(set) var stageStartedAt: Date?
+    @Published private(set) var scanWasStopped = false
+    @Published private(set) var skippedCategories: Set<CleanerCategory> = []
+    @Published private(set) var isSkippingDuplicates = false
+    @Published var optionalChecks: Set<CleanerCategory> = []
+
+    static let routineChecks: [CleanerCategory] = [.systemJunk, .virus, .startupItems, .performanceApps, .appUpdates]
+    static let fileChecks: [CleanerCategory] = [.largeFiles, .duplicates, .similarPhotos]
+
+    var scanPlan: [CleanerCategory] {
+        Self.routineChecks + Self.fileChecks.filter(optionalChecks.contains)
+    }
+
+    private var skipDuplicatesRequested = false
+
+    private var shouldSkipDuplicateScan: Bool {
+        get {
+            scanStopLock.lock()
+            defer { scanStopLock.unlock() }
+            return skipDuplicatesRequested
+        }
+        set {
+            scanStopLock.lock()
+            skipDuplicatesRequested = newValue
+            scanStopLock.unlock()
+        }
+    }
+
+    @MainActor
+    func skipDuplicates() {
+        guard isScanning, currentCategory == .duplicates, !shouldStopScanning else { return }
+        shouldSkipDuplicateScan = true
+        isSkippingDuplicates = true
+    }
     @Published private(set) var scanStageDurations: [CleanerCategory: TimeInterval] = [:]
 
     @MainActor
@@ -691,7 +726,13 @@ class SmartCleanerService: ObservableObject {
             guard !isCleaning && !Task.isCancelled else { return (false, false) }
             activeScanID = id
             shouldStopScanning = false
+            shouldSkipDuplicateScan = false
+            isSkippingDuplicates = false
+            scanWasStopped = false
             scanStartedAt = Date()
+            stageStartedAt = scanStartedAt
+            scanProgress = 0
+            progressRange = (0, 1)
             isScanning = true
             return (true, true)
         }
@@ -703,6 +744,11 @@ class SmartCleanerService: ObservableObject {
             await MainActor.run {
                 guard activeScanID == id else { return }
                 activeScanID = nil
+                scanWasStopped = shouldStopScanning || Task.isCancelled
+                shouldSkipDuplicateScan = false
+                isSkippingDuplicates = false
+                stageStartedAt = nil
+                progressRange = (0, 1)
                 isScanning = false
                 currentScanPath = ""
             }
@@ -988,13 +1034,17 @@ class SmartCleanerService: ObservableObject {
         guard !isCleaning && !isScanning else { return false }
         isCleaning = true
         cleaningWasStopped = false
+        cleanupFailedCount = 0
         setCleaningCancelled(false)
         let before = CleanupDiskSnapshot.capture()
         defer {
             isCleaning = false
             observedDiskSpaceChange = CleanupDiskSnapshot.capture()?.change(since: before)
         }
-        guard await deleteCleanupFile(file, bypassProtection: category == .largeFiles) else { return false }
+        guard await deleteCleanupFile(file, bypassProtection: category == .largeFiles) else {
+            cleanupFailedCount = 1
+            return false
+        }
         removeCleanedFiles([file.url.standardizedFileURL.resolvingSymlinksInPath().path])
         totalMovedToTrashSize += file.size
         totalCleanedSize += file.size
@@ -1626,6 +1676,8 @@ class SmartCleanerService: ObservableObject {
         
         // 辅助闭包：添加文件到组或散项
         let addItem: (CleanerFileItem, String) -> Void = { item, appIdentifier in
+            guard ScanResultIgnoreStore.shouldInclude(item.url),
+                  !InstallationResidueScanner.excludesGenericCleanup(item.url) else { return }
             if let info = findAppInfo(appIdentifier) {
                 let groupKey = info.bundleId ?? info.name.lowercased()
                 if let group = groupsMap[groupKey] {
@@ -2193,197 +2245,45 @@ class SmartCleanerService: ObservableObject {
     // MARK: - 损坏的登录项扫描
     // scanBrokenLoginItems 已删除 - 不符合"只清理缓存"原则
     
-    // MARK: - 扫描重复文件 - 多线程优化版
+    // MARK: - 扫描重复文件
+    @Published var duplicateScanMode: DuplicateScanMode = .recommended
+    /// An empty selection uses the four standard user folders.
+    @Published var duplicateScanRoots: [URL] = []
+    @Published private(set) var duplicateScanProgress = DuplicateScanProgress()
+    private let duplicateScanner = DuplicateFileScanner()
+
     func scanDuplicates() async {
-        await withScanSession { await self.performScanDuplicates() }
+        await scanAdditional(.duplicates)
     }
 
+    @MainActor
     private func performScanDuplicates() async {
-        await MainActor.run {
-            isScanning = true
-            setProgress(0)
-            duplicateGroups = []
-            currentCategory = .duplicates
+        setProgress(0)
+        duplicateGroups = []
+        currentCategory = .duplicates
+        duplicateScanProgress = DuplicateScanProgress()
+        let roots = duplicateScanRoots.isEmpty ? scanDirectories : duplicateScanRoots
+        let groups = await duplicateScanner.scan(
+            roots: roots,
+            mode: duplicateScanMode,
+            shouldCancel: { self.shouldStopScanning || self.shouldSkipDuplicateScan || Task.isCancelled }
+        ) { progress in
+            guard !self.shouldStopScanning, !self.shouldSkipDuplicateScan, !Task.isCancelled else { return }
+            self.duplicateScanProgress = progress
+            self.currentScanPath = progress.path
+            self.setProgress(progress.fraction)
         }
-        
-        // 1. 并行扫描所有目录，按文件大小分组
-        var sizeGroups: [Int64: [URL]] = [:]
-        let sizeGroupsCollector = ScanResultCollector<(Int64, URL)>()
-        
-        await withTaskGroup(of: [(Int64, URL)].self) { group in
-            for dir in scanDirectories {
-                group.addTask {
-                    await self.collectFilesBySize(in: dir)
-                }
-            }
-            
-            for await results in group {
-                await sizeGroupsCollector.appendContents(of: results)
-            }
-        }
-        
-        // 构建大小分组
-        let allSizeResults = await sizeGroupsCollector.getResults()
-        for (size, url) in allSizeResults {
-            if sizeGroups[size] == nil {
-                sizeGroups[size] = []
-            }
-            sizeGroups[size]?.append(url)
-        }
-        
-        let _ = allSizeResults.count
-        
-        // 2. 筛选出同大小的文件组（潜在重复）
-        let potentialDuplicates = sizeGroups.filter { $0.value.count > 1 }
-        let filesToProbe = potentialDuplicates.flatMap { $0.value }
-        
-        await MainActor.run {
-            setProgress(0.25)
-            currentScanPath = "正在快速筛选重复候选..."
-        }
-
-        // 3. Read only the head and tail first. Most equal-size files differ
-        // here, avoiding a second full-disk read for nonduplicates.
-        let quickResults = await hashDuplicateCandidates(
-            filesToProbe,
-            fullFile: false,
-            progressRange: (0.25, 0.48)
-        )
-        var quickGroups: [String: [URL]] = [:]
-        for (fingerprint, url) in quickResults { quickGroups[fingerprint, default: []].append(url) }
-        let filesToHash = quickGroups.values.filter { $0.count > 1 }.flatMap { $0 }
-
-        await MainActor.run { currentScanPath = "正在验证重复文件..." }
-
-        // 4. A complete SHA-256 digest remains the source of truth.
-        let hashResults = await hashDuplicateCandidates(
-            filesToHash,
-            fullFile: true,
-            progressRange: (0.48, 1.0)
-        )
-        var hashGroups: [String: [CleanerFileItem]] = [:]
-        for (hash, url) in hashResults {
-            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { continue }
-            hashGroups[hash, default: []].append(CleanerFileItem(
-                url: url,
-                name: url.lastPathComponent,
-                size: Int64(size),
-                groupId: hash
-            ))
-        }
-        
-        // 5. 筛选真正的重复组
-        let groups = hashGroups.compactMap { (hash, files) -> DuplicateGroup? in
-            guard files.count > 1 else { return nil }
-            return DuplicateGroup(hash: hash, files: files)
-        }.sorted { $0.wastedSize > $1.wastedSize }
-        
-        await MainActor.run {
-            duplicateGroups = groups
-            setProgress(1.0)
-            currentScanPath = ""
-        }
+        guard let groups, !shouldStopScanning, !shouldSkipDuplicateScan, !Task.isCancelled else { return }
+        duplicateGroups = groups
+        currentScanPath = ""
     }
 
-    /// Bounded concurrency is friendlier to a single local disk than creating
-    /// one hashing task per file. UI progress is published in batches.
-    private func hashDuplicateCandidates(
-        _ urls: [URL],
-        fullFile: Bool,
-        progressRange: (Double, Double)
-    ) async -> [(String, URL)] {
-        guard !urls.isEmpty else {
-            await MainActor.run { setProgress(progressRange.1) }
-            return []
-        }
-
-        let concurrency = min(4, urls.count)
-        var nextIndex = 0
-        var completed = 0
-        var results: [(String, URL)] = []
-        results.reserveCapacity(urls.count)
-
-        await withTaskGroup(of: (URL, String?).self) { group in
-            for _ in 0..<concurrency {
-                let url = urls[nextIndex]
-                nextIndex += 1
-                group.addTask {
-                    let digest = fullFile
-                        ? FileHashing.sha256(at: url) { self.shouldStopScanning || Task.isCancelled }
-                        : FileHashing.quickFingerprint(at: url) { self.shouldStopScanning || Task.isCancelled }
-                    return (url, digest)
-                }
-            }
-
-            while let (url, digest) = await group.next() {
-                if shouldStopScanning || Task.isCancelled {
-                    group.cancelAll()
-                    break
-                }
-                completed += 1
-                if let digest { results.append((digest, url)) }
-
-                if completed == urls.count || completed.isMultiple(of: 8) {
-                    let fraction = Double(completed) / Double(urls.count)
-                    let progress = progressRange.0 + fraction * (progressRange.1 - progressRange.0)
-                    await MainActor.run {
-                        setProgress(progress)
-                        currentScanPath = url.path
-                    }
-                }
-
-                if nextIndex < urls.count {
-                    let nextURL = urls[nextIndex]
-                    nextIndex += 1
-                    group.addTask {
-                        let digest = fullFile
-                            ? FileHashing.sha256(at: nextURL) { self.shouldStopScanning || Task.isCancelled }
-                            : FileHashing.quickFingerprint(at: nextURL) { self.shouldStopScanning || Task.isCancelled }
-                        return (nextURL, digest)
-                    }
-                }
-            }
-        }
-
-        return results
-    }
-    
-    /// 并行收集目录中的文件及其大小
-    private func collectFilesBySize(in directory: URL) async -> [(Int64, URL)] {
-        var results: [(Int64, URL)] = []
-        
-        guard let enumerator = fileManager.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return results }
-        
-        var lastUpdate = Date.distantPast
-        while let fileURL = enumerator.nextObject() as? URL {
-            if shouldStopScanning || Task.isCancelled { break }
-            if Date().timeIntervalSince(lastUpdate) >= 0.1 {
-                await MainActor.run { self.currentScanPath = fileURL.path }
-                lastUpdate = Date()
-            }
-            guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]),
-                  values.isSymbolicLink != true,
-                  values.isRegularFile == true,
-                  let isDir = values.isDirectory, !isDir,
-                  let size = values.fileSize, size > 1024,
-                  ScanResultIgnoreStore.shouldInclude(fileURL) else { continue }
-            
-            results.append((Int64(size), fileURL))
-        }
-        
-        return results
-    }
-    
     // MARK: - 扫描相似照片
     func scanSimilarPhotos() async {
-        await withScanSession { await self.performScanSimilarPhotos() }
+        await scanAdditional(.similarPhotos)
     }
 
-    private func performScanSimilarPhotos() async {
+    private func performScanSimilarPhotos(precollected: [SmartPhotoCandidate]? = nil) async {
         await MainActor.run {
             isScanning = true
             setProgress(0)
@@ -2392,8 +2292,12 @@ class SmartCleanerService: ObservableObject {
         }
         
         let picturesDir = fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Pictures")
-        let candidates = await collectPhotoCandidates(in: picturesDir)
+        let candidates: [SmartPhotoCandidate]
+        if let precollected { candidates = precollected }
+        else { candidates = await collectPhotoCandidates(in: picturesDir) }
+        guard !shouldStopScanning && !Task.isCancelled else { return }
         let photos = await buildPhotoFeatures(candidates)
+        guard !shouldStopScanning && !Task.isCancelled else { return }
         
         // 比较相似度
         let aspectCandidates = SmartPhotoAspectIndex(photos.map(\.aspectBucket))
@@ -2404,7 +2308,7 @@ class SmartCleanerService: ObservableObject {
             if shouldStopScanning || Task.isCancelled { break }
             guard !matched.contains(photos[i].url) else { continue }
 
-            if i.isMultiple(of: 16) || i == photos.count - 1 {
+            if i == photos.count - 1 || (i.isMultiple(of: 16) && claimScanPathUpdate()) {
                 let progress = 0.72 + (Double(i + 1) / Double(max(photos.count, 1))) * 0.28
                 await MainActor.run {
                     setProgress(progress)
@@ -2445,6 +2349,7 @@ class SmartCleanerService: ObservableObject {
             }
         }
         
+        guard !shouldStopScanning && !Task.isCancelled else { return }
         let groups = similarGroups.map { (key, files) in
             DuplicateGroup(hash: key, files: files)
         }.sorted { $0.totalSize > $1.totalSize }
@@ -2457,7 +2362,7 @@ class SmartCleanerService: ObservableObject {
     }
 
     private func collectPhotoCandidates(in directory: URL) async -> [SmartPhotoCandidate] {
-        let extensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tiff"]
+        let extensions = SmartHomeScan.photoExtensions
         let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
         guard let enumerator = fileManager.enumerator(
             at: directory,
@@ -2469,6 +2374,10 @@ class SmartCleanerService: ObservableObject {
         var lastUpdate = Date.distantPast
         while let url = enumerator.nextObject() as? URL {
             if shouldStopScanning || Task.isCancelled { break }
+            if LargeFileTraversalPolicy.excludedDirectoryNames.contains(url.lastPathComponent) {
+                enumerator.skipDescendants()
+                continue
+            }
             guard extensions.contains(url.pathExtension.lowercased()),
                   let values = try? url.resourceValues(forKeys: keys),
                   values.isRegularFile == true,
@@ -2510,7 +2419,7 @@ class SmartCleanerService: ObservableObject {
                 completed += 1
                 if let feature { features.append(feature) }
 
-                if completed == candidates.count || completed.isMultiple(of: 8) {
+                if completed == candidates.count || claimScanPathUpdate() {
                     let progress = Double(completed) / Double(candidates.count) * 0.72
                     let path = feature?.url.path ?? candidates[min(completed - 1, candidates.count - 1)].url.path
                     await MainActor.run {
@@ -2613,139 +2522,39 @@ class SmartCleanerService: ObservableObject {
         return items
     }
     
-    // MARK: - 扫描大文件 - 多线程优化版
+    // MARK: - Smart file analysis
+    @Published private(set) var unreadableLargeFilePaths = 0
+
     func scanLargeFiles(minSize: Int64 = 100 * 1024 * 1024) async {
-        await withScanSession { await self.performScanLargeFiles(minSize: minSize) }
+        await executeScanPlan([.largeFiles], replacingResults: false) { _ in
+            _ = await self.performScanLargeFiles(minSize: minSize)
+        }
     }
 
-    private func performScanLargeFiles(minSize: Int64) async { // 默认 100MB
+    private func performScanLargeFiles(minSize: Int64, collectPhotos: Bool = false) async -> [SmartPhotoCandidate]? {
         await MainActor.run {
-            isScanning = true
             setProgress(0)
             largeFiles = []
+            unreadableLargeFilePaths = 0
             currentCategory = .largeFiles
         }
-        
-        let homeDir = fileManager.homeDirectoryForCurrentUser
-        let applicationsDir = URL(fileURLWithPath: "/Applications")
-        let sharedDir = URL(fileURLWithPath: "/Users/Shared")
-        
-        // 获取所有可访问的卷 (排除系统引导卷，以免重复扫描)
-        var scanTargets: [URL] = [applicationsDir, sharedDir]
-        
-        // 1. 获取家目录下所有二级目录
-        var homeRootLargeFiles: [CleanerFileItem] = []
-        if let homeContents = try? fileManager.contentsOfDirectory(at: homeDir, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey], options: [.skipsHiddenFiles]) {
-            for url in homeContents {
-                let name = url.lastPathComponent
-                if name == "Library" { continue }
-                
-                guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]) else { continue }
-                
-                if values.isDirectory == true {
-                    scanTargets.append(url)
-                } else if let size = values.fileSize, Int64(size) >= minSize {
-                    homeRootLargeFiles.append(CleanerFileItem(url: url, name: url.lastPathComponent, size: Int64(size), groupId: "large"))
-                }
-            }
-        }
-        
-        // 2. 获取其他卷 (如外置硬盘)
-        if let volumes = try? fileManager.contentsOfDirectory(at: URL(fileURLWithPath: "/Volumes"), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for vol in volumes {
-                let name = vol.lastPathComponent
-                // 排除一些系统保留或特殊的挂载点 (通常 Macintosh HD 是指向根目录的连接或挂载)
-                if name == "Macintosh HD" || name == "Preboot" || name == "Recovery" || name == "VM" {
-                    continue
-                }
-                scanTargets.append(vol)
-            }
-        }
-        
-        // 并行扫描所有目录
-        let collector = ScanResultCollector<CleanerFileItem>()
-        // 预存家目录根文件
-        for file in homeRootLargeFiles {
-            await collector.append(file)
-        }
-        
-        let progressTracker = ScanProgressTracker()
-        await progressTracker.setTotalTasks(scanTargets.count)
-        
-        await withTaskGroup(of: [CleanerFileItem].self) { group in
-            for dirURL in scanTargets {
-                group.addTask {
-                    await self.scanDirectoryForLargeFiles(dirURL, minSize: minSize)
-                }
-            }
-            
-            for await dirItems in group {
-                await collector.appendContents(of: dirItems)
-                await progressTracker.completeTask()
-                
-                let progress = await progressTracker.getProgress()
-                await MainActor.run {
-                    self.setProgress(progress)
-                }
-            }
-        }
-        
-        let items = await collector.getResults()
-        
+
+        let result = await SmartHomeScan.collect(
+            root: fileManager.homeDirectoryForCurrentUser, minimumSize: minSize,
+            collectPhotos: collectPhotos,
+            stopped: { self.shouldStopScanning || Task.isCancelled },
+            publish: { path in await self.publishScanPath(path) }
+        )
+        guard !shouldStopScanning && !Task.isCancelled else { return nil }
         await MainActor.run {
-            largeFiles = items.sorted { $0.size > $1.size }
+            largeFiles = result.large
+            unreadableLargeFilePaths = result.inaccessible
             currentScanPath = ""
+            setProgress(1)
         }
+        return collectPhotos && result.inaccessible == 0 ? result.photos : nil
     }
-    
-    /// 扫描目录中的大文件
-    private func scanDirectoryForLargeFiles(_ directory: URL, minSize: Int64) async -> [CleanerFileItem] {
-        var items: [CleanerFileItem] = []
-        
-        guard let enumerator = fileManager.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return items }
-        
-        while let fileURL = enumerator.nextObject() as? URL {
-            if shouldStopScanning || Task.isCancelled { break }
-            await self.publishScanPath(fileURL.path)
 
-            guard let values = try? fileURL.resourceValues(
-                forKeys: [.fileSizeKey, .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey]
-            ) else { continue }
-
-            if values.isDirectory == true {
-                if LargeFileTraversalPolicy.shouldPrune(
-                    fileURL,
-                    isDirectory: true,
-                    isPackage: values.isPackage ?? false,
-                    isSymbolicLink: values.isSymbolicLink ?? false
-                ) {
-                    enumerator.skipDescendants()
-                }
-                continue
-            }
-
-            guard values.isRegularFile == true,
-                  values.isSymbolicLink != true,
-                  let size = values.fileSize, Int64(size) >= minSize else { continue }
-            
-            // ⚠️ 安全改进：大文件默认不勾选，需要用户手动确认才清理
-            let item = CleanerFileItem(
-                url: fileURL,
-                name: fileURL.lastPathComponent,
-                size: Int64(size),
-                groupId: "large",
-                isSelected: false  // 默认不选中
-            )
-            items.append(item)
-        }
-        
-        return items
-    }
-    
     // MARK: - 扫描性能优化 (内存占用过高)
     func scanPerformanceApps() async {
         await withScanSession { await self.performScanPerformanceApps() }
@@ -2813,6 +2622,7 @@ class SmartCleanerService: ObservableObject {
         }
         isCleaning = true
         cleaningWasStopped = false
+        cleanupFailedCount = 0
         setCleaningCancelled(false)
         let before = CleanupDiskSnapshot.capture()
         defer {
@@ -2832,6 +2642,7 @@ class SmartCleanerService: ObservableObject {
         removeCleanedFiles(completed)
         totalMovedToTrashSize += size
         totalCleanedSize += size
+        cleanupFailedCount = failed
         return (completed.count, failed, size)
     }
 
@@ -2959,6 +2770,18 @@ class SmartCleanerService: ObservableObject {
             stopCleaning()
             return
         }
+        scanWasStopped = false
+        scanStartedAt = nil
+        clearScanResults()
+    }
+
+    @MainActor
+    private func clearScanResults() {
+        scannedCategories = []
+        skippedCategories = []
+        scanStageDurations = [:]
+        unreadableLargeFilePaths = 0
+        duplicateScanProgress = DuplicateScanProgress()
         beginJunkUpdates()
         defer { endJunkUpdates() }
         userCacheFiles = []
@@ -2985,141 +2808,111 @@ class SmartCleanerService: ObservableObject {
         hasAppUpdates = false
     }
     
-    // MARK: - 一键扫描所有
+    // MARK: - Smart scan
     @MainActor
     func scanAll() async {
-        await withScanSession { await self.performScanAll() }
+        await runScanPlan(scanPlan, replacingResults: true)
+    }
+
+    /// Run a single optional check without discarding completed checks.
+    @MainActor
+    func scanAdditional(_ category: CleanerCategory) async {
+        guard Self.fileChecks.contains(category) else { return }
+        await runScanPlan([category], replacingResults: false)
     }
 
     @MainActor
-    private func performScanAll() async {
-        // 重置停止标志和已扫描分类
-        await MainActor.run { 
-            scannedCategories = []
-            scanStageDurations = [:]
-            scanStartedAt = Date()
-            scanProgress = 0.0
-            isScanning = true
-            isCleaning = false
-            totalCleanedSize = 0
-        }
-        
-        var stageStartedAt = ProcessInfo.processInfo.systemUptime
-        // --- 1. 系统垃圾 (仅缓存和日志) ---
-        await MainActor.run { 
-            currentCategory = .systemJunk
-            currentScanPath = "Scanning for system junk..."
-            progressRange = (0.0, 0.125)
-        }
-        await scanSystemJunk()
-        if shouldStopScanning || Task.isCancelled { return }
-        recordScanStage(.systemJunk, startedAt: stageStartedAt)
-        scannedCategories.insert(.systemJunk)
-        scanProgress = 0.125
-        stageStartedAt = ProcessInfo.processInfo.systemUptime
-        
-        // --- 2. 重复文件 ---
-        await MainActor.run { 
-            currentCategory = .duplicates
-            currentScanPath = "Searching for duplicates..."
-            progressRange = (0.125, 0.25)
-        }
-        await scanDuplicates()
-        if shouldStopScanning || Task.isCancelled { return }
-        recordScanStage(.duplicates, startedAt: stageStartedAt)
-        scannedCategories.insert(.duplicates)
-        scanProgress = 0.25
-        stageStartedAt = ProcessInfo.processInfo.systemUptime
-        
-        // --- 3. 相似照片 ---
-        await MainActor.run { 
-            currentCategory = .similarPhotos
-            currentScanPath = "Finding similar photos..."
-            progressRange = (0.25, 0.375)
-        }
-        await scanSimilarPhotos()
-        if shouldStopScanning || Task.isCancelled { return }
-        recordScanStage(.similarPhotos, startedAt: stageStartedAt)
-        scannedCategories.insert(.similarPhotos)
-        scanProgress = 0.375
-        stageStartedAt = ProcessInfo.processInfo.systemUptime
-        
-        // --- 4. 大文件 ---
-        await MainActor.run { 
-            currentCategory = .largeFiles
-            currentScanPath = "Scanning for large files..."
-            progressRange = (0.375, 0.5)
-        }
-        await scanLargeFiles()
-        if shouldStopScanning || Task.isCancelled { return }
-        recordScanStage(.largeFiles, startedAt: stageStartedAt)
-        scannedCategories.insert(.largeFiles)
-        scanProgress = 0.5
-        stageStartedAt = ProcessInfo.processInfo.systemUptime
-        
-        // --- 5. 病毒扫描 ---
-        await MainActor.run { 
-            currentCategory = .virus
-            currentScanPath = "Scanning for threats..."
-            progressRange = (0.5, 0.625)
-            // Malware scanner doesn't report progress yet, so it bars 0.5-0.625
-        }
-        await malwareScanner.scan(shouldCancel: { self.shouldStopScanning || Task.isCancelled })
-        if shouldStopScanning || Task.isCancelled { return }
-        self.virusThreats = malwareScanner.threats
-        recordScanStage(.virus, startedAt: stageStartedAt)
-        scannedCategories.insert(.virus)
-        scanProgress = 0.625
-        stageStartedAt = ProcessInfo.processInfo.systemUptime
-        
-        // --- 6. 启动项扫描 ---
-        await MainActor.run { 
-            currentCategory = .startupItems
-            currentScanPath = "Scanning startup items..."
-            progressRange = (0.625, 0.75)
-        }
-        await systemOptimizer.scanLaunchAgents()
-        if shouldStopScanning || Task.isCancelled { return }
-        startupItems = systemOptimizer.launchAgents.filter { $0.isEnabled }
-        recordScanStage(.startupItems, startedAt: stageStartedAt)
-        scannedCategories.insert(.startupItems)
-        scanProgress = 0.75
-        stageStartedAt = ProcessInfo.processInfo.systemUptime
-        
-        // --- 7. 性能优化 (查找高内存应用) ---
-        await MainActor.run { 
-             currentCategory = .performanceApps 
-             progressRange = (0.75, 0.875)
-        }
-        await scanPerformanceApps()
-        if shouldStopScanning || Task.isCancelled { return }
-        recordScanStage(.performanceApps, startedAt: stageStartedAt)
-        scannedCategories.insert(.performanceApps)
-        scanProgress = 0.875
-        stageStartedAt = ProcessInfo.processInfo.systemUptime
-        
-        // --- 8. 应用更新检查 ---
-        await MainActor.run { 
-            currentCategory = .appUpdates
-            currentScanPath = "Checking for updates..."
-            progressRange = (0.875, 1.0)
-        }
-        await updateChecker.checkForUpdates()
-        if shouldStopScanning || Task.isCancelled { return }
-        hasAppUpdates = updateChecker.hasUpdate
-        recordScanStage(.appUpdates, startedAt: stageStartedAt)
-        scannedCategories.insert(.appUpdates)
-        scanProgress = 1.0
-        progressRange = (0.0, 1.0)
-
-        
-        // 扫描结束
-        await MainActor.run {
-            isScanning = false
-            currentScanPath = ""
+    private func runScanPlan(_ plan: [CleanerCategory], replacingResults: Bool) async {
+        var photos: [SmartPhotoCandidate]?
+        await executeScanPlan(plan, replacingResults: replacingResults) { category in
+            switch category {
+            case .systemJunk:
+                await self.scanSystemJunk()
+            case .virus:
+                await self.malwareScanner.scan(shouldCancel: { self.shouldStopScanning || Task.isCancelled })
+                if !self.shouldStopScanning && !Task.isCancelled {
+                    self.virusThreats = self.malwareScanner.threats
+                }
+            case .startupItems:
+                await self.systemOptimizer.scanLaunchAgents()
+                self.startupItems = self.systemOptimizer.launchAgents.filter { $0.isEnabled }
+            case .performanceApps:
+                await self.scanPerformanceApps()
+            case .appUpdates:
+                await self.updateChecker.checkForUpdates()
+                self.hasAppUpdates = self.updateChecker.hasUpdate
+            case .largeFiles:
+                photos = await self.performScanLargeFiles(
+                    minSize: 100 * 1024 * 1024, collectPhotos: plan.contains(.similarPhotos)
+                )
+            case .duplicates:
+                await self.performScanDuplicates()
+            case .similarPhotos:
+                await self.performScanSimilarPhotos(precollected: photos)
+            default:
+                break
+            }
         }
     }
-    
+
+    @MainActor
+    func executeScanPlan(
+        _ plan: [CleanerCategory], replacingResults: Bool,
+        perform: @escaping @MainActor (CleanerCategory) async -> Void
+    ) async {
+        guard !plan.isEmpty else { return }
+        await withScanSession {
+            await self.performScanPlan(plan, replacingResults: replacingResults, perform: perform)
+        }
+    }
+
+    @MainActor
+    private func performScanPlan(
+        _ plan: [CleanerCategory], replacingResults: Bool,
+        perform: @MainActor (CleanerCategory) async -> Void
+    ) async {
+        if replacingResults { clearScanResults() }
+        let count = Double(plan.count)
+        for (index, category) in plan.enumerated() {
+            guard !shouldStopScanning && !Task.isCancelled else { return }
+            let start = ProcessInfo.processInfo.systemUptime
+            stageStartedAt = Date()
+            currentCategory = category
+            currentScanPath = ""
+            scannedCategories.remove(category)
+            skippedCategories.remove(category)
+            scanStageDurations[category] = nil
+            progressRange = (Double(index) / count, Double(index + 1) / count)
+            scanProgress = progressRange.start
+            await perform(category)
+            guard !shouldStopScanning && !Task.isCancelled else {
+                // An interrupted stage must never contribute an unreviewed selection.
+                switch category {
+                case .systemJunk: clearScanResults()
+                case .virus: virusThreats = []
+                case .startupItems: startupItems = []
+                case .performanceApps: performanceApps = []
+                case .appUpdates: hasAppUpdates = false
+                case .duplicates: duplicateGroups = []
+                case .similarPhotos: similarPhotoGroups = []
+                case .largeFiles: largeFiles = []
+                default: break
+                }
+                return
+            }
+            if category == .duplicates && shouldSkipDuplicateScan {
+                duplicateGroups = []
+                skippedCategories.insert(category)
+                shouldSkipDuplicateScan = false
+                isSkippingDuplicates = false
+            } else {
+                recordScanStage(category, startedAt: start)
+                scannedCategories.insert(category)
+            }
+            scanProgress = progressRange.end
+        }
+    }
+
     @Published var isCleaning = false
     @Published var cleaningDescription: String = ""
     @Published var cleaningCurrentCategory: CleanerCategory? = nil
@@ -3139,6 +2932,7 @@ class SmartCleanerService: ObservableObject {
         guard !isCleaning && !isScanning else { return (0, 0, 0, []) }
         isCleaning = true
         cleaningWasStopped = false
+        cleanupFailedCount = 0
         setCleaningCancelled(false)
         cleanedCategories = []
         lastFailedCleanupFiles = []
@@ -3177,10 +2971,10 @@ class SmartCleanerService: ObservableObject {
             for file in files where file.isSelected {
                 guard !cleaningWasStopped && !Task.isCancelled else { break }
                 let path = file.url.standardizedFileURL.resolvingSymlinksInPath().path
-                guard selectedRoots.contains(file.url.standardizedFileURL.resolvingSymlinksInPath().path),
+                guard selectedRoots.contains(path),
                       seen.insert(path).inserted else { continue }
                 // A previously removed parent already accounts for this item.
-                guard !completed.contains(where: { path.hasPrefix($0 + "/") }) else { continue }
+                guard !CleanupFileSystem.hasAncestor(of: path, in: completed) else { continue }
                 if await deleteCleanupFile(file, bypassProtection: bypassProtection) {
                     completed.insert(path)
                     success += 1
@@ -3249,6 +3043,7 @@ class SmartCleanerService: ObservableObject {
         }
         if Task.isCancelled { cleaningWasStopped = true }
         lastFailedCleanupFiles = failedFiles
+        cleanupFailedCount = failed
         return (success, failed, size, failedFiles)
     }
 
@@ -3258,6 +3053,7 @@ class SmartCleanerService: ObservableObject {
         guard !isCleaning && !isScanning else { return (0, files.count, 0) }
         isCleaning = true
         cleaningWasStopped = false
+        cleanupFailedCount = 0
         setCleaningCancelled(false)
         let diskBefore = CleanupDiskSnapshot.capture()
         defer {
@@ -3289,16 +3085,18 @@ class SmartCleanerService: ObservableObject {
         var retainedPaths = Set<String>()
         lastFailedCleanupFiles = files.filter { file in
             let path = file.url.standardizedFileURL.resolvingSymlinksInPath().path
-            let removed = completed.contains(path) || completed.contains { path.hasPrefix($0 + "/") }
+            let removed = completed.contains(path) || CleanupFileSystem.hasAncestor(of: path, in: completed)
             return !removed && retainedPaths.insert(path).inserted
         }
+        cleanupFailedCount = lastFailedCleanupFiles.count
         return (success, lastFailedCleanupFiles.count, size)
     }
 
     private func deleteCleanupFile(_ file: CleanerFileItem, bypassProtection: Bool) async -> Bool {
         let path = file.url.standardizedFileURL.resolvingSymlinksInPath().path
         let trash = fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").resolvingSymlinksInPath().path
-        guard path != trash && !path.hasPrefix(trash + "/"),
+        guard ScanResultIgnoreStore.shouldInclude(file.url),
+              path != trash && !path.hasPrefix(trash + "/"),
               !file.url.pathComponents.contains(".Trashes") else { return false }
         if let candidate = file.installationResidue {
             guard file.url == candidate.url,
@@ -3308,6 +3106,7 @@ class SmartCleanerService: ObservableObject {
         } else {
             guard deletionAllowed(file.url, bypassProtection && !file.isDirectory) else { return false }
         }
+        guard !Task.isCancelled, !isCleaningCancelled(), ScanResultIgnoreStore.shouldInclude(file.url) else { return false }
         return await cleanupFile(file.url, false)
     }
 
@@ -3317,7 +3116,7 @@ class SmartCleanerService: ObservableObject {
         defer { endJunkUpdates() }
         let removed: (CleanerFileItem) -> Bool = { file in
             let path = file.url.standardizedFileURL.resolvingSymlinksInPath().path
-            return paths.contains(path) || paths.contains { path.hasPrefix($0 + "/") }
+            return paths.contains(path) || CleanupFileSystem.hasAncestor(of: path, in: paths)
         }
         userCacheFiles.removeAll(where: removed)
         systemCacheFiles.removeAll(where: removed)
@@ -3449,9 +3248,8 @@ class SmartCleanerService: ObservableObject {
         let runningAppList = NSWorkspace.shared.runningApplications
         var addedBundleIds = Set<String>()
         
-        _ = getInstalledAppInfo() // Unused
-        
         for file in files {
+            let path = file.url.path
             // 尝试通过 groupId (通常是 bundleId 或应用名) 匹配
             let groupId = file.groupId
             
@@ -3472,7 +3270,7 @@ class SmartCleanerService: ObservableObject {
                 }
                 
                 // 2. 检查文件路径是否包含 Bundle ID (例如 Containers/com.apple.Safari)
-                if file.url.path.contains(bundleId) {
+                if path.contains(bundleId) {
                     if !addedBundleIds.contains(bundleId) {
                         runningApps.append((name: app.localizedName ?? file.name, icon: app.icon, bundleId: bundleId))
                         addedBundleIds.insert(bundleId)

@@ -564,15 +564,11 @@ class DeepCleanScanner: ObservableObject {
         )
         
         let results = await scanDirectoryConcurrently(directories: scanRoots, configuration: config) { url, values -> DeepCleanItem? in
-            // SAFETY: Skip .app bundles and application-related files
-            self.updateScanningUrl(url.path) // Trigger progress update
-            
-            if url.path.contains(".app") || 
-               url.path.contains("/Applications/") ||
-               url.path.contains("/Library/") { // Double check for Library in path
-                return nil
-            }
-            
+            guard LargeFileTraversalPolicy.acceptsFile(url, values: values, minimumSize: config.minFileSize),
+                  !url.pathComponents.contains("Applications"), !url.pathComponents.contains("Library"),
+                  !url.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }) else { return nil }
+            self.updateScanningUrl(url.path)
+
             return DeepCleanItem(
                 url: url,
                 name: url.lastPathComponent,

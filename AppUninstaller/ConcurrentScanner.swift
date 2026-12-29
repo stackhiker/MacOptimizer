@@ -268,33 +268,49 @@ enum FileHashing {
         guard sampleSize > 0, !shouldCancel(),
               let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
+        guard let length = try? handle.seekToEnd(), let size = Int64(exactly: length) else { return nil }
+        return digest(handle, size: size, sampleSize: sampleSize, shouldCancel: shouldCancel)?
+            .map { String(format: "%02x", $0) }.joined()
+    }
 
+    /// Read exactly the requested bytes. A short read must not turn an incomplete
+    /// file into a valid digest. The caller can check the open descriptor's identity.
+    static func digest(_ handle: FileHandle, size: Int64, sampleSize: Int? = nil,
+                       shouldCancel: () -> Bool, didRead: (Int) -> Void = { _ in }) -> Data? {
+        guard size >= 0, !shouldCancel() else { return nil }
+        var hash = SHA256()
+        func read(_ length: Int64) throws -> Bool {
+            var remaining = length
+            while remaining > 0 {
+                guard !shouldCancel(),
+                      let data = try handle.read(upToCount: Int(min(remaining, 1_048_576))),
+                      !data.isEmpty else { return false }
+                hash.update(data: data)
+                didRead(data.count)
+                remaining -= Int64(data.count)
+            }
+            return true
+        }
         do {
-            let length = try handle.seekToEnd()
-            guard !shouldCancel() else { return nil }
             try handle.seek(toOffset: 0)
-
-            var digest = SHA256()
-            var bigEndianLength = length.bigEndian
-            withUnsafeBytes(of: &bigEndianLength) { digest.update(data: Data($0)) }
-
-            if length <= UInt64(sampleSize * 2) {
-                if let data = try handle.read(upToCount: Int(length)), !data.isEmpty {
-                    digest.update(data: data)
+            if let sampleSize {
+                guard sampleSize > 0 else { return nil }
+                var length = UInt64(size).bigEndian
+                withUnsafeBytes(of: &length) { hash.update(data: Data($0)) }
+                let sample = Int64(sampleSize)
+                if size > sample && size - sample > sample {
+                    guard try read(sample), !shouldCancel() else { return nil }
+                    try handle.seek(toOffset: UInt64(size - sample))
+                    guard try read(sample) else { return nil }
+                } else {
+                    guard try read(size) else { return nil }
                 }
             } else {
-                if let head = try handle.read(upToCount: sampleSize), !head.isEmpty {
-                    digest.update(data: head)
-                }
-                guard !shouldCancel() else { return nil }
-                try handle.seek(toOffset: length - UInt64(sampleSize))
-                if let tail = try handle.read(upToCount: sampleSize), !tail.isEmpty {
-                    digest.update(data: tail)
-                }
+                guard try read(size), !shouldCancel(),
+                      try handle.read(upToCount: 1)?.isEmpty != false else { return nil }
             }
-
             guard !shouldCancel() else { return nil }
-            return digest.finalize().map { String(format: "%02x", $0) }.joined()
+            return Data(hash.finalize())
         } catch {
             return nil
         }
@@ -317,16 +333,9 @@ enum FileHashing {
     static func sha256(at url: URL, shouldCancel: () -> Bool = { Task.isCancelled }) -> String? {
         guard !shouldCancel(), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        var digest = SHA256()
-        do {
-            while true {
-                if shouldCancel() { return nil }
-                guard let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty else { break }
-                digest.update(data: data)
-            }
-            guard !shouldCancel() else { return nil }
-            return digest.finalize().map { String(format: "%02x", $0) }.joined()
-        } catch { return nil }
+        guard let length = try? handle.seekToEnd(), let size = Int64(exactly: length) else { return nil }
+        return digest(handle, size: size, shouldCancel: shouldCancel)?
+            .map { String(format: "%02x", $0) }.joined()
     }
 }
 

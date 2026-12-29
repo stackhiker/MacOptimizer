@@ -64,25 +64,24 @@ enum CleanupFileSystem {
         var roots: [(path: String, length: Int)] = []
         roots.reserveCapacity(candidates.count)
         for path in candidates {
-            var end = path.endIndex
-            var hasAncestor = false
-            while let slash = path[..<end].lastIndex(of: "/") {
-                // The root case was handled above. Inspect complete path
-                // components so /cache never covers /cache-other.
-                if slash == path.startIndex { break }
-                if candidates.contains(String(path[..<slash])) {
-                    hasAncestor = true
-                    break
-                }
-                end = slash
-            }
-            if !hasAncestor { roots.append((path, path.count)) }
+            if !hasAncestor(of: path, in: candidates) { roots.append((path, path.count)) }
         }
         roots.sort {
             if $0.length == $1.length { return $0.path < $1.path }
             return $0.length < $1.length
         }
         return roots.map(\.path)
+    }
+
+    static func hasAncestor(of path: String, in candidates: Set<String>) -> Bool {
+        guard !candidates.isEmpty else { return false }
+        var end = path.endIndex
+        while let slash = path[..<end].lastIndex(of: "/") {
+            if slash == path.startIndex { return path != "/" && candidates.contains("/") }
+            if candidates.contains(String(path[..<slash])) { return true }
+            end = slash
+        }
+        return false
     }
 
     static func contains(_ child: URL, in parent: URL) -> Bool {

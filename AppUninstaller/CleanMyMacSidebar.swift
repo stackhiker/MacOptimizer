@@ -203,7 +203,7 @@ struct CleanMyMacSidebar: View {
                 return ActivityStatus(text: localized("清理中", "Cleaning"), isBusy: true)
             }
             if smartCleaner.isScanning {
-                return ActivityStatus(text: formattedSize(smartCleaner.totalCleanableSize), isBusy: true)
+                return ActivityStatus(text: smartCleaner.currentCategory.localizedName(for: loc.currentLanguage), isBusy: true)
             }
             return completedSizeStatus(scanned: smartCleaner.totalCleanableSize, cleaned: smartCleaner.totalCleanedSize)
 
