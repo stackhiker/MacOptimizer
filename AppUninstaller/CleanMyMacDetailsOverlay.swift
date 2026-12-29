@@ -37,6 +37,7 @@ struct CleanMyMacDetailsOverlay: View {
         self.loc = loc
         self._isPresented = isPresented
         self._selectedRoot = State(initialValue: initialCategory == .trash ? .trash : .systemJunk)
+        self._expandedCategories = State(initialValue: initialCategory == .oldUpdates ? [.oldUpdates] : [])
     }
 
     var body: some View {
@@ -100,6 +101,7 @@ struct CleanMyMacDetailsOverlay: View {
                 Button(allSelected ? localized("取消全选", "Deselect All") : localized("全选", "Select All")) {
                     setAllSelected(!allSelected)
                 }
+                .help(localized("AI 工具更新残留需在所属分类中单独选择。", "Select AI tool update leftovers separately in their category."))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.white.opacity(0.78))
                 .buttonStyle(.plain)
@@ -203,7 +205,7 @@ struct CleanMyMacDetailsOverlay: View {
     }
 
     private func detailGroup(_ category: CleanerCategory) -> some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             Button {
                 withAnimation(.easeInOut(duration: 0.14)) {
                     if expandedCategories.contains(category) {
@@ -243,8 +245,14 @@ struct CleanMyMacDetailsOverlay: View {
             .buttonStyle(.plain)
 
             if expandedCategories.contains(category) {
-                ForEach(sortedFiles(service.filesFor(category: category)), id: \.url) { file in
-                    fileRow(file, category: category)
+                let files = sortedFiles(service.filesFor(category: category))
+                if category == .oldUpdates {
+                    InstallationResidueRows(items: files, residue: \.installationResidue, selected: \.isSelected,
+                                            setSelection: service.setAIUpdateSelection) { file in
+                        fileRow(file, category: category)
+                    }
+                } else {
+                    ForEach(files, id: \.url) { file in fileRow(file, category: category) }
                 }
             }
         }
@@ -256,17 +264,23 @@ struct CleanMyMacDetailsOverlay: View {
         } label: {
             HStack(spacing: 10) {
                 replicaCheckbox(file.isSelected ? .all : .none, action: {})
+                    .allowsHitTesting(false)
 
-                Image(nsImage: file.icon)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 20, height: 20)
+                if file.installationResidue?.isAIToolUpdate == true {
+                    Image(systemName: "shippingbox").frame(width: 20, height: 20)
+                } else {
+                    Image(nsImage: file.icon)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 20, height: 20)
+                }
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(file.name)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.white.opacity(0.78))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                     Text(file.url.deletingLastPathComponent().path)
                         .font(.system(size: 9))
                         .foregroundColor(.white.opacity(0.35))
@@ -287,6 +301,7 @@ struct CleanMyMacDetailsOverlay: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(file.name + "\n" + file.url.path)
         .scanResultContextMenu(
             isSelected: file.isSelected,
             displayName: file.name,
@@ -381,23 +396,32 @@ struct CleanMyMacDetailsOverlay: View {
     }
 
     private var allSelected: Bool {
-        let categories = systemCategories + [.trash]
-        let populated = categories.filter { !service.filesFor(category: $0).isEmpty }
-        return !populated.isEmpty && populated.allSatisfy(service.isCategoryAllSelected)
+        bulkSelectionComplete(in: systemCategories + [.trash])
+    }
+
+    // Unchecked AI updates must not keep the global button stuck on Select All.
+    private func bulkSelectionComplete(in categories: [CleanerCategory]) -> Bool {
+        var hasSelection = false
+        for category in categories {
+            for file in service.filesFor(category: category) {
+                if file.isSelected { hasSelection = true }
+                else if file.installationResidue?.isAIToolUpdate != true { return false }
+            }
+        }
+        return hasSelection
     }
 
     private func setAllSelected(_ selected: Bool) {
         for category in systemCategories + [.trash] {
-            service.toggleCategorySelection(category, forceTo: selected)
+            service.toggleCategorySelection(category, forceTo: selected, includeAIUpdates: false)
         }
     }
 
     private func toggle(_ root: RootCategory) {
         let categories = root == .trash ? [.trash] : systemCategories
-        let populated = categories.filter { !service.filesFor(category: $0).isEmpty }
-        let target = !populated.allSatisfy(service.isCategoryAllSelected)
+        let target = !bulkSelectionComplete(in: categories)
         for category in categories {
-            service.toggleCategorySelection(category, forceTo: target)
+            service.toggleCategorySelection(category, forceTo: target, includeAIUpdates: false)
         }
     }
 

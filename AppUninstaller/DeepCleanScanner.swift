@@ -41,6 +41,7 @@ struct DeepCleanItem: Identifiable, @unchecked Sendable {
         guard let installationResidue else { return nil }
         let loc = LocalizationManager.shared
         switch installationResidue.kind {
+        case .aiToolUpdate: return loc.text("AI 工具更新残留。保留当前版本，确认组件可用后再清理。", "AI tool update leftovers. Check that the current helper works before removing old copies.")
         case .appBackup: return loc.text(simplifiedChinese: "旧版本应用备份；请确认不再需要回退。", traditionalChinese: "舊版本應用程式備份；請確認不再需要還原。", english: "Old app backup; confirm you no longer need it for rollback.", japanese: "旧アプリのバックアップです。復元が不要か確認してください。", korean: "이전 앱 백업입니다. 복원이 필요 없는지 확인하세요.", russian: "Старая копия приложения. Убедитесь, что откат не нужен.")
         case .codexInstallStaging: return loc.text(simplifiedChinese: "已停用的安装暂存文件；请确认当前版本可正常使用。", traditionalChinese: "已停用的安裝暫存檔；請確認目前版本可正常使用。", english: "Inactive installation files; confirm the current version works.", japanese: "未使用のインストールファイルです。現在のバージョンの動作を確認してください。", korean: "사용하지 않는 설치 파일입니다. 현재 버전의 작동을 확인하세요.", russian: "Неактивные файлы установки. Проверьте работу текущей версии.")
         case .sparkleDownload: return loc.text(simplifiedChinese: "旧更新下载包；再次安装时可能需要重新下载。", traditionalChinese: "舊更新下載套件；再次安裝時可能需要重新下載。", english: "Old update download; reinstalling may require another download.", japanese: "古い更新パッケージです。再インストール時に再ダウンロードが必要な場合があります。", korean: "이전 업데이트 파일입니다. 재설치 시 다시 다운로드해야 할 수 있습니다.", russian: "Старый пакет обновления. Для переустановки может потребоваться загрузка.")
@@ -1233,14 +1234,21 @@ class DeepCleanScanner: ObservableObject {
         objectWillChange.send()
     }
     
-    func toggleCategorySelection(_ category: DeepCleanCategory, to newState: Bool) {
-        let categoryItems = items.filter { $0.category == category }
-        for item in categoryItems {
-            if let idx = items.firstIndex(where: { $0.id == item.id }) {
-                items[idx].isSelected = newState
-            }
+    @MainActor
+    func setAIUpdateSelection(_ ids: Set<UUID>, selected: Bool) {
+        var updated = items
+        for i in updated.indices where ids.contains(updated[i].id) && updated[i].installationResidue?.isAIToolUpdate == true {
+            updated[i].isSelected = selected
         }
-        objectWillChange.send()
+        items = updated
+    }
+
+    func toggleCategorySelection(_ category: DeepCleanCategory, to newState: Bool) {
+        var updated = items
+        for i in updated.indices where updated[i].category == category {
+            updated[i].isSelected = newState
+        }
+        items = updated
     }
     
     func selectItems(in category: DeepCleanCategory) {

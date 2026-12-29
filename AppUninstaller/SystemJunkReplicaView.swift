@@ -320,6 +320,20 @@ struct SystemJunkReplicaView: View {
                 }
                 .padding(.top, 8)
 
+                if cleaner.junkItems.contains(where: { $0.installationResidue?.isAIToolUpdate == true }) {
+                    Button {
+                        selectedCategoryID = "oldUpdates"
+                        searchText = ""
+                        showingDetails = true
+                    } label: {
+                        Label(localized("查看 AI 工具更新残留", "Review AI tool update leftovers"), systemImage: "shippingbox")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.cyan)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
+                }
+
                 HStack(spacing: 15) {
                     Button {
                         selectedCategoryID = firstPopulatedCategoryID
@@ -373,6 +387,7 @@ struct SystemJunkReplicaView: View {
                 Button(anyItemsSelected ? localized("取消全选", "Deselect All") : localized("全选", "Select All")) {
                     setAllSelected(!anyItemsSelected)
                 }
+                .help(localized("AI 工具更新残留需在所属分类中单独选择。", "Select AI tool update leftovers separately in their category."))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.white.opacity(0.78))
                 .buttonStyle(.plain)
@@ -475,8 +490,11 @@ struct SystemJunkReplicaView: View {
 
             ScrollView(showsIndicators: true) {
                 LazyVStack(spacing: 0) {
-                    ForEach(filteredItems) { item in
-                        itemRow(item)
+                    if selectedDescriptor.type == .oldUpdates {
+                        InstallationResidueRows(items: filteredItems, residue: \.installationResidue,
+                                                selected: \.isSelected, setSelection: setAIUpdateSelection, row: itemRow)
+                    } else {
+                        ForEach(filteredItems) { item in itemRow(item) }
                     }
                 }
                 .padding(.horizontal, 10)
@@ -494,10 +512,14 @@ struct SystemJunkReplicaView: View {
             HStack(spacing: 11) {
                 checkVisual(item.isSelected ? .all : .none)
 
-                Image(nsImage: NSWorkspace.shared.icon(forFile: item.path.path))
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 25, height: 25)
+                if item.installationResidue?.isAIToolUpdate == true {
+                    Image(systemName: "shippingbox").frame(width: 25, height: 25)
+                } else {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: item.path.path))
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 25, height: 25)
+                }
 
                 Text(item.name)
                     .font(.system(size: 11, weight: .medium))
@@ -517,6 +539,7 @@ struct SystemJunkReplicaView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(item.name + "\n" + item.path.path)
         .scanResultContextMenu(
             isSelected: item.isSelected,
             displayName: item.name,
@@ -733,12 +756,18 @@ struct SystemJunkReplicaView: View {
     }
 
     private func setAllSelected(_ selected: Bool) {
-        setSelected(moduleItems, selected)
+        let items = moduleItems
+        setSelected(selected ? items.filter { $0.installationResidue?.isAIToolUpdate != true } : items, selected)
     }
 
     private func setSelected(_ items: [JunkItem], _ selected: Bool) {
-        items.forEach { $0.isSelected = selected }
+        for item in items where item.isSelected != selected { item.isSelected = selected }
         publishSelectionChanges()
+    }
+
+    private func setAIUpdateSelection(_ ids: Set<UUID>, selected: Bool) {
+        let matches = cleaner.junkItems.filter { ids.contains($0.id) && $0.installationResidue?.isAIToolUpdate == true }
+        setSelected(matches, selected)
     }
 
     /// JunkItem is a reference type. Reassigning the published collection
@@ -873,6 +902,88 @@ struct SystemJunkReplicaView: View {
 
     private func localized(_ chinese: String, _ english: String) -> String {
         loc.text(chinese, english)
+    }
+}
+
+/// Group existing rows without copying selection state or changing their actions.
+struct InstallationResidueRows<Item: Identifiable, Row: View>: View where Item.ID == UUID {
+    let items: [Item]
+    let residue: KeyPath<Item, InstallationResidue?>
+    let selected: KeyPath<Item, Bool>
+    let setSelection: @MainActor (Set<UUID>, Bool) -> Void
+    let row: (Item) -> Row
+    @ObservedObject private var loc = LocalizationManager.shared
+    @State private var expanded: [String: Bool] = [:]
+
+    var body: some View {
+        let updates = items.filter { $0[keyPath: residue]?.isAIToolUpdate == true }
+        if updates.isEmpty {
+            ForEach(items, content: row)
+        } else {
+            let others = items.filter { $0[keyPath: residue]?.isAIToolUpdate != true }
+            let groups = Dictionary(grouping: updates) { $0[keyPath: residue]?.aiToolSource ?? "" }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(loc.text("AI 工具更新残留", "AI tool update leftovers")).bold()
+                Text(loc.text("仅列出至少 7 天未变更的项目。默认不选，保留当前版本。",
+                              "Unchanged for at least 7 days. Unselected by default. The current version is kept."))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.system(size: 11))
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            ForEach(groups.keys.sorted(), id: \.self) { source in
+                if let group = groups[source] {
+                    sourceRows(source, group)
+                }
+            }
+            if !others.isEmpty {
+                Text(loc.text("其他安装残留与旧备份", "Other installation files and backups"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(others, content: row)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sourceRows(_ source: String, _ group: [Item]) -> some View {
+        let shown = expanded[source] ?? (group.count <= 8)
+        let bytes = group.reduce(Int64(0)) { $0 + ($1[keyPath: residue]?.size ?? 0) }
+        let count = group.filter { $0[keyPath: selected] }.count
+        let all = count == group.count
+        let title = source.replacingOccurrences(of: " Test", with: loc.text(" 测试版", " Test"))
+        HStack(spacing: 8) {
+            Button {
+                expanded[source] = !shown
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: shown ? "chevron.down" : "chevron.right")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).bold()
+                        Text(loc.text("已选 \(count) / \(group.count) 项", "\(count) of \(group.count) selected")
+                             + " · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(group.first?[keyPath: residue]?.url.deletingLastPathComponent().path ?? title)
+            Button(all ? loc.text("取消本组", "Deselect group") : loc.text("全选本组", "Select group")) {
+                let ids = group.compactMap { item -> UUID? in
+                    guard let candidate = item[keyPath: residue] else { return nil }
+                    return all || ScanResultIgnoreStore.shouldInclude(candidate.url) ? item.id : nil
+                }
+                setSelection(Set(ids), !all)
+            }
+            .controlSize(.small)
+            .help(title)
+        }
+        .font(.system(size: 11))
+        .padding(9)
+        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+        .padding(.bottom, 3)
+        if shown { ForEach(group, content: row) }
     }
 }
 

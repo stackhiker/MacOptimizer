@@ -3,7 +3,7 @@ import CryptoKit
 import Darwin
 
 struct InstallationResidue: Identifiable, Hashable, Sendable {
-    enum Kind: String, Sendable { case appBackup, codexInstallStaging, sparkleDownload, verificationTemporary, projectBackup }
+    enum Kind: String, Sendable { case appBackup, codexInstallStaging, sparkleDownload, verificationTemporary, projectBackup, aiToolUpdate }
     struct Identity: Hashable, Sendable {
         let device: UInt64
         let inode: UInt64
@@ -17,6 +17,15 @@ struct InstallationResidue: Identifiable, Hashable, Sendable {
     let size: Int64
     let kind: Kind
     let identity: Identity
+
+    var isAIToolUpdate: Bool { kind == .aiToolUpdate }
+    var aiToolSource: String { Self.source(for: url.deletingLastPathComponent()) }
+
+    fileprivate static func source(for root: URL) -> String {
+        let parent = root.deletingLastPathComponent().lastPathComponent
+        let client = [".codex", "official-codex"].contains(parent) ? "Codex" : "Traex"
+        return root.pathComponents.contains(".codex-traex-test") ? client + " Test" : client
+    }
 }
 
 /// Deliberately narrow rules for this app's installation artifacts. No general
@@ -28,18 +37,27 @@ struct InstallationResidueScanner: Sendable {
         let traexCache: URL
         let temporary: URL
         let projectBackups: URL
+        var computerUseRoots: [URL] = []
+
+        static func computerUseRoots(in home: URL) -> [URL] {
+            [".trae/cli", ".codex", ".codex-traex-test/trae/cli", ".codex-traex-test/official-codex"].map {
+                home.appendingPathComponent($0).appendingPathComponent("computer-use")
+            }
+        }
+
         static let live: Roots = {
             let home = FileManager.default.homeDirectoryForCurrentUser
             return Roots(applications: URL(fileURLWithPath: "/Applications"),
                          codexRuntimes: home.appendingPathComponent(".cache/codex-runtimes"),
                          traexCache: home.appendingPathComponent("Library/Caches/com.bytedance.local.traex.runtime"),
                          temporary: URL(fileURLWithPath: "/private/tmp"),
-                         projectBackups: home.appendingPathComponent("workspace/MacOptimizer/build/backups"))
+                         projectBackups: home.appendingPathComponent("workspace/MacOptimizer/build/backups"),
+                         computerUseRoots: computerUseRoots(in: home))
         }()
     }
     struct Budget: Sendable {
         var maximumCandidates: Int = 512
-        var maximumEntries: Int = 100_000
+        var maximumEntries: Int = 300_000 // Hundreds of update pairs, each with about 500 entries.
         var timeout: TimeInterval = 20
     }
     struct ActivitySnapshot: Sendable {
@@ -71,7 +89,7 @@ struct InstallationResidueScanner: Sendable {
 
     static let managedRootPaths: [String] = {
         let roots = Roots.live
-        return [roots.codexRuntimes.path, roots.traexCache.path, roots.projectBackups.path]
+        return [roots.codexRuntimes.path, roots.traexCache.path, roots.projectBackups.path] + roots.computerUseRoots.map(\.path)
     }()
 
     /// Pure lexical checks: safe to call while filtering or presenting results.
@@ -82,7 +100,7 @@ struct InstallationResidueScanner: Sendable {
 
     static func excludesGenericCleanup(path: String, roots: Roots) -> Bool {
         let path = lexicalPath(path)
-        for root in [roots.codexRuntimes, roots.traexCache, roots.projectBackups] {
+        for root in [roots.codexRuntimes, roots.traexCache, roots.projectBackups] + roots.computerUseRoots {
             let managed = lexicalPath(root.path)
             if within(path, managed) || within(managed, path) { return true }
         }
@@ -98,7 +116,7 @@ struct InstallationResidueScanner: Sendable {
 
     func scan(shouldCancel: @escaping @Sendable () -> Bool = { false }) async -> [InstallationResidue] {
         let worker = Task.detached(priority: .utility) {
-            scanSynchronously(shouldCancel: { shouldCancel() || Task.isCancelled })
+            await scanCandidates(shouldCancel: { shouldCancel() || Task.isCancelled })
         }
         return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
     }
@@ -122,9 +140,9 @@ struct InstallationResidueScanner: Sendable {
         return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
     }
 
-    private struct Rule { let kind: InstallationResidue.Kind; let root: URL; let isDirectory: Bool }
+    private struct Rule: Sendable { let kind: InstallationResidue.Kind; let root: URL; let isDirectory: Bool }
 
-    private func scanSynchronously(shouldCancel: @escaping @Sendable () -> Bool) -> [InstallationResidue] {
+    private func scanCandidates(shouldCancel: @escaping @Sendable () -> Bool) async -> [InstallationResidue] {
         guard !shouldCancel() else { return [] }
         let activity = self.activity?() ?? Self.captureActivity(shouldCancel: shouldCancel)
         guard activity.isComplete, !shouldCancel() else { return [] }
@@ -174,7 +192,56 @@ struct InstallationResidueScanner: Sendable {
             if let item = inspect(url, rule: rule, activity: activity, remaining: &remaining,
                                   deadline: deadline, shouldCancel: shouldCancel) { result.append(item) }
         }
+        // Do not let a backlog of updates crowd out unrelated installation
+        // candidates. Inspect only direct children of the known component roots.
+        let capacity = max(0, budget.maximumCandidates - result.count)
+        var updates: [(URL, Rule)] = []
+        for root in roots.computerUseRoots {
+            guard !shouldCancel() else { return [] }
+            guard updates.count < capacity, ProcessInfo.processInfo.systemUptime < deadline else { break }
+            guard Self.lexicalPath(root.path) == Self.lexicalPath(root.resolvingSymlinksInPath().path),
+                  let children = try? FileManager.default.contentsOfDirectory(atPath: root.path),
+                  children.count <= budget.maximumEntries else { continue }
+            for name in children.sorted() where name.hasPrefix(".refresh-") {
+                guard updates.count < capacity, !shouldCancel() else { break }
+                let url = root.appendingPathComponent(name, isDirectory: true)
+                guard let rule = classify(url), rule.kind == .aiToolUpdate else { continue }
+                updates.append((url.standardizedFileURL, rule))
+            }
+        }
+        if !updates.isEmpty && remaining > 0 && !shouldCancel() {
+            let paths = roots.computerUseRoots.map { Self.lexicalPath($0.path) }
+            let active = activity.activePaths.filter { path in paths.contains { Self.within(path, $0) } }
+            let snapshot = ActivitySnapshot(activePaths: active, isComplete: true)
+            result += await inspectUpdates(updates, activity: snapshot, remaining: remaining,
+                                           deadline: deadline, shouldCancel: shouldCancel)
+        }
         return shouldCancel() ? [] : result
+    }
+
+    /// The same entry and wall-clock budgets cover all workers. Keep directory
+    /// I/O bounded even when a profile contains hundreds of old helper copies.
+    private func inspectUpdates(_ updates: [(URL, Rule)], activity: ActivitySnapshot, remaining: Int,
+                                deadline: TimeInterval, shouldCancel: @escaping @Sendable () -> Bool) async -> [InstallationResidue] {
+        let workers = min(4, updates.count)
+        return await withTaskGroup(of: [InstallationResidue].self) { group in
+            for offset in 0..<workers {
+                group.addTask {
+                    var available = remaining / workers + (offset < remaining % workers ? 1 : 0)
+                    var found: [InstallationResidue] = []
+                    for index in stride(from: offset, to: updates.count, by: workers) {
+                        guard available > 0, !shouldCancel(), ProcessInfo.processInfo.systemUptime < deadline else { break }
+                        let (url, rule) = updates[index]
+                        if let item = inspect(url, rule: rule, activity: activity, remaining: &available,
+                                              deadline: deadline, shouldCancel: shouldCancel) { found.append(item) }
+                    }
+                    return found
+                }
+            }
+            var found: [InstallationResidue] = []
+            for await batch in group { found += batch }
+            return found.sorted { $0.url.path < $1.url.path }
+        }
     }
 
     /// Re-derive the rule from trusted roots and exact names; candidate metadata
@@ -183,6 +250,10 @@ struct InstallationResidueScanner: Sendable {
         let path = Self.lexicalPath(url.path)
         let parent = Self.lexicalPath(url.deletingLastPathComponent().path)
         let name = url.lastPathComponent
+        if name.hasPrefix(".refresh-"), Self.matches(name, #"^\.refresh-[A-Za-z0-9]{6}\z"#),
+           let root = roots.computerUseRoots.first(where: { Self.lexicalPath($0.path) == parent }) {
+            return Rule(kind: .aiToolUpdate, root: root, isDirectory: true)
+        }
         if parent == Self.lexicalPath(roots.applications.path), Self.isApplicationBackup(name) {
             return Rule(kind: .appBackup, root: roots.applications, isDirectory: true)
         }
@@ -219,7 +290,7 @@ struct InstallationResidueScanner: Sendable {
         let cutoff = now().timeIntervalSince1970 - minimumAge
         var records: [String] = []
         var size: Int64 = 0
-        func add(_ entry: URL, _ info: stat) -> Bool {
+        func add(_ relative: String, _ info: stat) -> Bool {
             remaining -= 1
             guard remaining >= 0, !shouldCancel(), ProcessInfo.processInfo.systemUptime < deadline,
                   eligible(info), Double(info.st_mtimespec.tv_sec) <= cutoff,
@@ -228,6 +299,7 @@ struct InstallationResidueScanner: Sendable {
             guard kind == S_IFREG || kind == S_IFDIR || kind == S_IFLNK else { return false }
             var linkTarget = ""
             if kind == S_IFLNK {
+                let entry = URL(fileURLWithPath: path + relative, isDirectory: false)
                 guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: entry.path) else { return false }
                 let targetURL = target.hasPrefix("/") ? URL(fileURLWithPath: target)
                     : entry.deletingLastPathComponent().appendingPathComponent(target)
@@ -242,22 +314,41 @@ struct InstallationResidueScanner: Sendable {
                 guard size <= Int64.max - bytes else { return false }
                 size += bytes
             }
-            let relative = String(Self.lexicalPath(entry.path).dropFirst(activityPath.count))
             records.append("\(relative)\u{0}\(info.st_dev):\(info.st_ino):\(info.st_mode):\(info.st_uid):\(info.st_size):\(Self.modified(info)):\(Self.changed(info))\u{0}\(linkTarget)")
             return true
         }
-        guard add(url, rootInfo) else { return nil }
+        guard add("", rootInfo) else { return nil }
+        if rule.kind == .aiToolUpdate, !isComputerUseUpdate(url, root: rule.root) { return nil }
         if rule.isDirectory {
             // Walk packages explicitly. App/framework bundles must contribute all
             // regular files, while internal links are inspected but never followed.
-            var pending = [url]
+            // Keep relative paths throughout the walk. Building and standardizing
+            // a URL for each resource dominates a large set of app bundles.
+            var pending = [""]
             while let directory = pending.popLast() {
-                guard !shouldCancel(), ProcessInfo.processInfo.systemUptime < deadline,
-                      let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return nil }
-                for entry in children {
+                guard !shouldCancel(), ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                let fd = open(path + directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { return nil }
+                guard let handle = fdopendir(fd) else { close(fd); return nil }
+                defer { closedir(handle) }
+                while true {
+                    errno = 0
+                    guard let entry = readdir(handle) else {
+                        guard errno == 0 else { return nil }
+                        break
+                    }
                     var info = stat()
-                    guard Self.metadata(entry, into: &info), info.st_dev == rootInfo.st_dev, add(entry, info) else { return nil }
-                    if info.st_mode & S_IFMT == S_IFDIR { pending.append(entry) }
+                    let name = withUnsafePointer(to: &entry.pointee.d_name) { bytes -> String? in
+                        let raw = UnsafeRawPointer(bytes).assumingMemoryBound(to: CChar.self)
+                        guard let name = String(validatingUTF8: raw) else { return nil }
+                        if name == "." || name == ".." { return name }
+                        return fstatat(fd, raw, &info, AT_SYMLINK_NOFOLLOW) == 0 ? name : nil
+                    }
+                    guard let name else { return nil }
+                    if name == "." || name == ".." { continue }
+                    let relative = directory + "/" + name
+                    guard info.st_dev == rootInfo.st_dev, add(relative, info) else { return nil }
+                    if info.st_mode & S_IFMT == S_IFDIR { pending.append(relative) }
                 }
             }
         }
@@ -270,10 +361,46 @@ struct InstallationResidueScanner: Sendable {
             digest.update(data: Data("\(data.count):".utf8))
             digest.update(data: data)
         }
-        return InstallationResidue(url: url, name: url.lastPathComponent, size: size, kind: rule.kind,
+        let name = rule.kind == .aiToolUpdate
+            ? "\(InstallationResidue.source(for: rule.root)) · Computer Use · \(url.lastPathComponent)"
+            : url.lastPathComponent
+        return InstallationResidue(url: url, name: name, size: size, kind: rule.kind,
               identity: .init(device: UInt64(bitPattern: Int64(rootInfo.st_dev)), inode: UInt64(rootInfo.st_ino),
                               modifiedNanoseconds: Self.modified(rootInfo), changedNanoseconds: Self.changed(rootInfo),
                               treeDigest: digest.finalize().map { String(format: "%02x", $0) }.joined()))
+    }
+
+    /// A refresh directory is disposable only when an independent installation
+    /// is present and the folder contains exclusively known helper bundles.
+    private func isComputerUseUpdate(_ url: URL, root: URL) -> Bool {
+        let helper = "Codex Computer Use.app"
+        var info = stat()
+        guard Self.metadata(root, into: &info), eligible(info), info.st_mode & S_IFMT == S_IFDIR,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: url.path),
+              names.contains(helper), names.allSatisfy({ $0 == helper || $0 == "previous.app" }),
+              isComputerUseHelper(root.appendingPathComponent(helper)) else { return false }
+        return names.allSatisfy { isComputerUseHelper(url.appendingPathComponent($0)) }
+    }
+
+    private func isComputerUseHelper(_ app: URL) -> Bool {
+        let contents = app.appendingPathComponent("Contents")
+        let macOS = contents.appendingPathComponent("MacOS")
+        let plist = contents.appendingPathComponent("Info.plist")
+        let executable = "SkyComputerUseService"
+        var info = stat()
+        for dir in [app, contents, macOS] {
+            guard Self.metadata(dir, into: &info), eligible(info), info.st_mode & S_IFMT == S_IFDIR else { return false }
+        }
+        guard Self.metadata(macOS.appendingPathComponent(executable), into: &info),
+              eligible(info), info.st_mode & S_IFMT == S_IFREG, info.st_size > 0, info.st_mode & 0o111 != 0,
+              Self.metadata(plist, into: &info), eligible(info), info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= 1_048_576,
+              let data = try? Data(contentsOf: plist),
+              let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return false }
+        return values["CFBundleIdentifier"] as? String == "com.openai.sky.CUAService" &&
+            values["CFBundleExecutable"] as? String == executable &&
+            values["CFBundlePackageType"] as? String == "APPL"
     }
 
     private func eligible(_ info: stat) -> Bool {

@@ -4,6 +4,31 @@ import XCTest
 
 final class SmartInstallationResidueTests: XCTestCase {
     @MainActor
+    func testAIUpdatesRequireExplicitSelectionEvenAfterGlobalSelectAll() async throws {
+        let fixture = try ResidueFixture()
+        defer { fixture.remove() }
+        let original = try await fixture.candidate()
+        let ai = InstallationResidue(url: original.url, name: "Computer Use", size: original.size,
+                                     kind: .aiToolUpdate, identity: original.identity)
+        let service = SmartCleanerService(installationResidueScan: { [ai] })
+        service.oldUpdateFiles = await service.scanInstallationResidues()
+        service.userCacheFiles = [CleanerFileItem(url: original.url.deletingLastPathComponent().appendingPathComponent("cache"),
+                                                  name: "cache", size: 10, groupId: "cache", isSelected: false)]
+        XCTAssertFalse(try XCTUnwrap(service.oldUpdateFiles.first).isSelected)
+        service.toggleMainCategorySelection(.systemJunk)
+        XCTAssertTrue(service.userCacheFiles[0].isSelected)
+        XCTAssertFalse(service.oldUpdateFiles[0].isSelected)
+        service.toggleMainCategorySelection(.systemJunk)
+        XCTAssertFalse(service.userCacheFiles[0].isSelected)
+        service.toggleCategorySelection(.oldUpdates, forceTo: true)
+        XCTAssertTrue(service.oldUpdateFiles[0].isSelected)
+        service.toggleCategorySelection(.oldUpdates, forceTo: true, includeAIUpdates: false)
+        XCTAssertTrue(service.oldUpdateFiles[0].isSelected)
+        service.toggleCategorySelection(.oldUpdates, forceTo: false, includeAIUpdates: false)
+        XCTAssertFalse(service.oldUpdateFiles[0].isSelected)
+    }
+
+    @MainActor
     func testDiscoveredResidueRemainsVisibleButUnselected() async throws {
         let fixture = try ResidueFixture()
         defer { fixture.remove() }

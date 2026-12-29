@@ -494,6 +494,7 @@ struct SmartCleanerReplicaView: View {
                 }
             }
         case .cleanup(let size):
+            let hasAIUpdates = service.oldUpdateFiles.contains { $0.installationResidue?.isAIToolUpdate == true }
             VStack(spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     let pair = formattedSizeParts(size)
@@ -509,7 +510,9 @@ struct SmartCleanerReplicaView: View {
                         .font(.system(size: 10))
                         .foregroundColor(.white.opacity(0.55))
                 } else if !service.oldUpdateFiles.isEmpty {
-                    Text(localized("安装残留与旧备份需在详情中手动勾选", "Review and select installation residues in Details"))
+                    Text(hasAIUpdates
+                         ? localized("AI 工具更新残留需在详情中手动勾选", "Review and select AI tool update leftovers in Details")
+                         : localized("安装残留与旧备份需在详情中手动勾选", "Review and select installation residues in Details"))
                         .font(.system(size: 10))
                         .foregroundColor(.white.opacity(0.55))
                         .multilineTextAlignment(.center)
@@ -517,7 +520,7 @@ struct SmartCleanerReplicaView: View {
                 Button {
                     if cleaningFinished { selectedModule = .trash }
                     else {
-                        detailCategory = .systemJunk
+                        detailCategory = hasAIUpdates ? .oldUpdates : .systemJunk
                         showDetailSheet = true
                     }
                 } label: {

@@ -22,6 +22,7 @@ final class InstallationResidueScannerTests: XCTestCase {
                       traexCache: directory.appendingPathComponent("TraexCache"),
                       temporary: directory.appendingPathComponent("temporary"),
                       projectBackups: directory.appendingPathComponent("backups"))
+        roots.computerUseRoots = InstallationResidueScanner.Roots.computerUseRoots(in: directory)
         for root in [roots.applications, roots.codexRuntimes, roots.traexCache, roots.temporary, roots.projectBackups] {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         }
@@ -51,6 +52,146 @@ final class InstallationResidueScannerTests: XCTestCase {
         return try XCTUnwrap(found.first)
     }
 
+    @discardableResult
+    private func computerUseApp(in parent: URL, named name: String = "Codex Computer Use.app",
+                                overrides: [String: String] = [:]) throws -> URL {
+        let contents = parent.appendingPathComponent(name).appendingPathComponent("Contents")
+        let executable = try file(contents.appendingPathComponent("MacOS/SkyComputerUseService"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let info = ["CFBundleIdentifier": "com.openai.sky.CUAService",
+                    "CFBundleExecutable": "SkyComputerUseService",
+                    "CFBundlePackageType": "APPL"].merging(overrides) { _, new in new }
+        let data = try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
+        try data.write(to: contents.appendingPathComponent("Info.plist"))
+        return executable
+    }
+
+    func testComputerUseRefreshesInStandardAndTestProfilesKeepCurrentApps() async throws {
+        let paths = [".trae/cli/computer-use", ".codex-traex-test/trae/cli/computer-use",
+                     ".codex/computer-use", ".codex-traex-test/official-codex/computer-use"]
+        var expected = Set<String>()
+        for (index, path) in paths.enumerated() {
+            let root = directory.appendingPathComponent(path)
+            let refresh = root.appendingPathComponent(".refresh-aZ0123")
+            try computerUseApp(in: root)
+            try computerUseApp(in: refresh)
+            if index.isMultiple(of: 2) { try computerUseApp(in: refresh, named: "previous.app") }
+            expected.insert(refresh.path)
+        }
+        let service = scanner()
+        let found = await service.scan()
+        XCTAssertEqual(found.count, expected.count)
+        XCTAssertEqual(Set(found.map { $0.url.path }), expected)
+        for candidate in found {
+            XCTAssertEqual(candidate.kind, .aiToolUpdate)
+            XCTAssertTrue(candidate.isAIToolUpdate)
+            expectTrue(await service.validateForRemoval(candidate))
+        }
+    }
+
+    @MainActor
+    func testOnlyExplicitlySelectedTestProfileIsPassedToTrash() async throws {
+        let production = directory.appendingPathComponent(".trae/cli/computer-use")
+        let test = directory.appendingPathComponent(".codex-traex-test/trae/cli/computer-use")
+        for root in [production, test] {
+            try computerUseApp(in: root)
+            try computerUseApp(in: root.appendingPathComponent(".refresh-123abc"))
+        }
+        let service = scanner()
+        let found = await service.scan()
+        XCTAssertEqual(Set(found.map(\.aiToolSource)), ["Traex", "Traex Test"])
+        let testUpdate = try XCTUnwrap(found.first { $0.aiToolSource == "Traex Test" })
+        var moved: [URL] = []
+        let deep = DeepCleanScanner(scanCategory: { _ in [] }, trashItem: { moved.append($0) },
+                                    scanInstallationResidues: { found },
+                                    residueValidator: { await service.validateForRemoval($0) })
+        await deep.startScan()
+        XCTAssertEqual(deep.selectedCount, 0)
+        let testItem = try XCTUnwrap(deep.items.first { $0.url == testUpdate.url })
+        deep.setAIUpdateSelection([testItem.id], selected: true)
+        XCTAssertEqual(deep.selectedCount, 1)
+        XCTAssertEqual(deep.selectedSize, testUpdate.size)
+        let result = await deep.cleanSelected()
+        XCTAssertEqual(result.count, 1)
+        XCTAssertEqual(moved, [testUpdate.url])
+        XCTAssertEqual(deep.items.map { $0.installationResidue?.aiToolSource }, ["Traex"])
+
+        let smart = SmartCleanerService(installationResidueScan: { found })
+        smart.oldUpdateFiles = await smart.scanInstallationResidues()
+        let testRow = try XCTUnwrap(smart.oldUpdateFiles.first { $0.url == testUpdate.url })
+        smart.setAIUpdateSelection([testRow.id], selected: true)
+        XCTAssertEqual(smart.oldUpdateFiles.filter(\.isSelected).map(\.url), [testUpdate.url])
+        smart.setAIUpdateSelection([testRow.id], selected: false)
+        XCTAssertEqual(smart.systemJunkTotalSize, 0)
+    }
+
+    func testComputerUseRejectsLookalikesAndUnrelatedContents() async throws {
+        let root = directory.appendingPathComponent(".trae/cli/computer-use")
+        try computerUseApp(in: root)
+        for suffix in ["ABCDE", "ABCDEFG", "AB_CD1", "ABCDE六"] {
+            try computerUseApp(in: root.appendingPathComponent(".refresh-\(suffix)"))
+        }
+        try computerUseApp(in: root.appendingPathComponent("other/.refresh-abcdef"))
+        let extra = root.appendingPathComponent(".refresh-EXTRA1")
+        try computerUseApp(in: extra)
+        try file(extra.appendingPathComponent("notes.txt"))
+        let previous = root.appendingPathComponent(".refresh-PREV01")
+        try computerUseApp(in: previous, named: "previous.app")
+        let badPrevious = root.appendingPathComponent(".refresh-PREV02")
+        try computerUseApp(in: badPrevious)
+        try computerUseApp(in: badPrevious, named: "previous.app", overrides: ["CFBundleIdentifier": "example.other"])
+        let keys = ["CFBundleIdentifier", "CFBundleExecutable", "CFBundlePackageType"]
+        for (index, key) in keys.enumerated() {
+            let refresh = root.appendingPathComponent(".refresh-INFO0\(index)")
+            try computerUseApp(in: refresh, overrides: [key: "unrelated"])
+        }
+        let missing = root.appendingPathComponent(".refresh-NOINFO")
+        try computerUseApp(in: missing)
+        try FileManager.default.removeItem(at: missing.appendingPathComponent("Codex Computer Use.app/Contents/Info.plist"))
+        let executable = try computerUseApp(in: root.appendingPathComponent(".refresh-NOEXEC"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: executable.path)
+        expectTrue(await scanner().scan().isEmpty)
+    }
+
+    func testComputerUseNeedsIndependentCurrentAppAtScanAndRemoval() async throws {
+        let root = directory.appendingPathComponent(".codex-traex-test/trae/cli/computer-use")
+        let refresh = root.appendingPathComponent(".refresh-123abc")
+        try computerUseApp(in: refresh)
+        let service = scanner()
+        expectTrue(await service.scan().isEmpty)
+        try computerUseApp(in: root, overrides: ["CFBundleIdentifier": "example.other"])
+        expectTrue(await service.scan().isEmpty)
+        try computerUseApp(in: root)
+        let candidate = try await onlyCandidate(service)
+        let current = root.appendingPathComponent("Codex Computer Use.app")
+        try FileManager.default.removeItem(at: current)
+        expectFalse(await service.validateForRemoval(candidate))
+        try FileManager.default.createSymbolicLink(at: current, withDestinationURL: refresh.appendingPathComponent(current.lastPathComponent))
+        expectTrue(await service.scan().isEmpty)
+        expectFalse(await service.validateForRemoval(candidate))
+    }
+
+    func testComputerUseRechecksAgeActivityAndReplacement() async throws {
+        let root = directory.appendingPathComponent(".codex/computer-use")
+        try computerUseApp(in: root)
+        let refresh = root.appendingPathComponent(".refresh-abc123")
+        let executable = try computerUseApp(in: refresh)
+        let service = scanner()
+        let candidate = try await onlyCandidate(service)
+        clock = Date()
+        expectTrue(await scanner().scan().isEmpty)
+        expectFalse(await scanner().validateForRemoval(candidate))
+        activity.set(.init(activePaths: [executable.path], isComplete: true))
+        expectTrue(await service.scan().isEmpty)
+        expectFalse(await service.validateForRemoval(candidate))
+        activity.set(.init(activePaths: [], isComplete: true))
+        expectTrue(await service.validateForRemoval(candidate))
+        try FileManager.default.moveItem(at: executable, to: directory.appendingPathComponent("original"))
+        try file(executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        expectFalse(await service.validateForRemoval(candidate))
+    }
+
     func testExactRulesCoverFiveKindsAndKeepPrimaryRuntimeAndNewestBackup() async throws {
         let app = try backup()
         let staging = roots.codexRuntimes.appendingPathComponent("codex-runtime-install-fixture")
@@ -65,6 +206,7 @@ final class InstallationResidueScannerTests: XCTestCase {
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-100)], ofItemAtPath: old.path)
         let found = await scanner().scan()
         XCTAssertEqual(found.count, 5)
+        XCTAssertFalse(found.contains { $0.isAIToolUpdate })
         XCTAssertEqual(Set(found.map(\.kind)), Set([.appBackup, .codexInstallStaging, .sparkleDownload, .verificationTemporary, .projectBackup]))
         XCTAssertTrue(found.contains { $0.url.standardizedFileURL.path == app.standardizedFileURL.path })
         XCTAssertFalse(found.contains { $0.url == newest || $0.url.path.contains("codex-primary-runtime") })
@@ -174,6 +316,13 @@ final class InstallationResidueScannerTests: XCTestCase {
     }
 
     func testManagedRootAncestorsCannotBeSwallowedByGenericCleanup() {
+        for root in roots.computerUseRoots {
+            for url in [root.deletingLastPathComponent(), root, root.appendingPathComponent("Codex Computer Use.app"),
+                        root.appendingPathComponent(".refresh-a1b2c3/previous.app")] {
+                XCTAssertTrue(InstallationResidueScanner.excludesGenericCleanup(path: url.path, roots: roots), url.path)
+            }
+            XCTAssertFalse(InstallationResidueScanner.excludesGenericCleanup(path: root.path + "-other/file", roots: roots))
+        }
         XCTAssertTrue(InstallationResidueScanner.excludesGenericCleanup(path: roots.codexRuntimes.deletingLastPathComponent().path, roots: roots))
         XCTAssertTrue(InstallationResidueScanner.excludesGenericCleanup(path: roots.codexRuntimes.appendingPathComponent("codex-primary-runtime").path, roots: roots))
         XCTAssertTrue(InstallationResidueScanner.excludesGenericCleanup(path: roots.traexCache.path, roots: roots))

@@ -211,7 +211,9 @@ class SafetyGuard {
     /// A narrow exception for a freshly verified installation residue. Callers
     /// cannot grant this exception by passing a path or a generic override flag.
     func isSafeToDeleteInstallationResidue(_ candidate: InstallationResidue) async -> Bool {
-        guard await InstallationResidueScanner().validateForRemoval(candidate) else { return false }
+        guard ScanResultIgnoreStore.shouldInclude(candidate.url),
+              await InstallationResidueScanner().validateForRemoval(candidate),
+              ScanResultIgnoreStore.shouldInclude(candidate.url) else { return false }
         return checkDeletion(candidate.url, ignoreProtection: false, verifiedInstallationResidue: true)
     }
 

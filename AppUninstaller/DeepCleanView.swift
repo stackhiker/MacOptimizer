@@ -762,7 +762,9 @@ struct DeepCleanView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 8) {
                             if category == .installationResidues && !items.isEmpty {
-                                Text(loc.text(simplifiedChinese: "需要确认", traditionalChinese: "需要確認", english: "Review Required", japanese: "確認が必要", korean: "확인 필요", russian: "Требуется проверка"))
+                                Text(items.contains { $0.installationResidue?.isAIToolUpdate == true }
+                                     ? loc.text("含 AI 工具更新残留，需确认", "Includes AI tool updates for review")
+                                     : loc.text(simplifiedChinese: "需要确认", traditionalChinese: "需要確認", english: "Review Required", japanese: "確認が必要", korean: "확인 필요", russian: "Требуется проверка"))
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(.yellow)
                             }
@@ -1376,13 +1378,19 @@ struct DeepCleanDetailView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(items) { item in
-                            DeepCleanItemRow(item: item, scanner: scanner)
-                            
-                            if item.id != items.last?.id {
-                                Divider()
-                                    .background(Color.white.opacity(0.1))
-                                    .padding(.horizontal, 16)
+                        if category == .installationResidues {
+                            InstallationResidueRows(items: items, residue: \.installationResidue, selected: \.isSelected,
+                                                    setSelection: scanner.setAIUpdateSelection) { item in
+                                DeepCleanItemRow(item: item, scanner: scanner)
+                            }
+                        } else {
+                            ForEach(items) { item in
+                                DeepCleanItemRow(item: item, scanner: scanner)
+                                if item.id != items.last?.id {
+                                    Divider()
+                                        .background(Color.white.opacity(0.1))
+                                        .padding(.horizontal, 16)
+                                }
                             }
                         }
                     }
@@ -1463,6 +1471,8 @@ struct DeepCleanItemRow: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.white)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(item.name + "\n" + item.url.path)
                 
                 Text(item.url.path)
                     .font(.system(size: 9))

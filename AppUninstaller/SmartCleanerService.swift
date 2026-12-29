@@ -1202,10 +1202,17 @@ class SmartCleanerService: ObservableObject {
         defer { endJunkUpdates() }
         let currentState = getSelectionState(for: mainCategory)
         // 如果当前是全部选中，则取消全选；否则（部分选中或未选中）全选
-        let newSelected = (currentState != .all)
-        
+        let newSelected: Bool
+        if mainCategory == .systemJunk && currentState == .partial {
+            newSelected = mainCategory.subcategories.contains { category in
+                filesFor(category: category).contains { !$0.isSelected && $0.installationResidue?.isAIToolUpdate != true }
+            }
+        } else {
+            newSelected = currentState != .all
+        }
+
         for category in mainCategory.subcategories {
-            toggleCategorySelection(category, forceTo: newSelected)
+            toggleCategorySelection(category, forceTo: newSelected, includeAIUpdates: false)
         }
         
         // 确保触发更新
@@ -1243,9 +1250,18 @@ class SmartCleanerService: ObservableObject {
         objectWillChange.send()
     }
     
+    @MainActor
+    func setAIUpdateSelection(_ ids: Set<UUID>, selected: Bool) {
+        var updated = oldUpdateFiles
+        for i in updated.indices where ids.contains(updated[i].id) && updated[i].installationResidue?.isAIToolUpdate == true {
+            updated[i].isSelected = selected
+        }
+        oldUpdateFiles = updated
+    }
+
     /// 切换整个子分类的选中状态
     @MainActor
-    func toggleCategorySelection(_ category: CleanerCategory, forceTo: Bool? = nil) {
+    func toggleCategorySelection(_ category: CleanerCategory, forceTo: Bool? = nil, includeAIUpdates: Bool = true) {
         beginJunkUpdates()
         defer { endJunkUpdates() }
         let files = filesFor(category: category)
@@ -1267,7 +1283,7 @@ class SmartCleanerService: ObservableObject {
         case .systemCache:
             systemCacheFiles = Self.settingSelection(systemCacheFiles, to: targetState)
         case .oldUpdates:
-            oldUpdateFiles = Self.settingSelection(oldUpdateFiles, to: targetState)
+            oldUpdateFiles = Self.settingSelection(oldUpdateFiles, to: targetState, includeAIUpdates: includeAIUpdates)
         case .userCache:
             userCacheFiles = Self.settingSelection(userCacheFiles, to: targetState)
             // 同时更新分组
@@ -1310,9 +1326,12 @@ class SmartCleanerService: ObservableObject {
         objectWillChange.send()
     }
 
-    private static func settingSelection(_ files: [CleanerFileItem], to selected: Bool) -> [CleanerFileItem] {
+    private static func settingSelection(_ files: [CleanerFileItem], to selected: Bool, includeAIUpdates: Bool = true) -> [CleanerFileItem] {
         var updated = files
-        for index in updated.indices { updated[index].isSelected = selected }
+        for index in updated.indices {
+            if selected && !includeAIUpdates && updated[index].installationResidue?.isAIToolUpdate == true { continue }
+            updated[index].isSelected = selected
+        }
         return updated
     }
     
