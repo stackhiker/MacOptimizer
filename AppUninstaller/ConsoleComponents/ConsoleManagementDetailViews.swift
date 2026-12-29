@@ -250,31 +250,24 @@ private struct ConsoleAppDetailSheet: View {
             Button(localized("取消", "Cancel"), role: .cancel) {}
             Button(localized("移到废纸篓", "Move Data to Trash"), role: .destructive) { cleanApplicationData() }
         } message: {
-            Text(localized("将清理缓存、日志和配置等残留数据，但保留应用本体。运行中的应用会先被强制退出。", "Caches, logs and preferences will be moved to Trash while the app remains installed. A running app will be force quit first."))
+            Text(localized("将把默认选中的应用数据移至废纸篓，保留应用和共享容器。清理前会强制退出运行中的应用，未保存的内容可能丢失。", "Default app data selections will move to Trash. The app and shared containers are kept. A running app will be force quit and may lose unsaved work."))
         }
     }
 
     private func localized(_ chinese: String, _ english: String) -> String { loc.text(chinese, english) }
 
     private func cleanApplicationData() {
-        Task {
-            isWorking = true
-            if let process = app.process {
-                await processService.cleanAppData(for: process)
-            } else {
-                let files = await ResidualFileScanner().scanResidualFiles(for: app.app)
-                await MainActor.run {
-                    files.forEach { $0.isSelected = true }
-                    app.app.residualFiles = files
-                }
-                _ = await FileRemover().removeResidualFiles(of: app.app, moveToTrash: true)
+        guard !isWorking else { return }
+        isWorking = true
+        resultMessage = nil
+        Task { @MainActor in
+            let outcome = await processService.cleanAppData(for: app.app, process: app.process)
+            if case .removed(let result, _) = outcome {
+                appScanner.applyRemovalResult(result, to: app.app)
             }
-            await appScanner.refreshAppSize(for: app.app)
-            await MainActor.run {
-                isWorking = false
-                resultMessage = localized("应用数据清理完成", "Application data cleaned")
-                onChanged()
-            }
+            resultMessage = outcome.message(loc)
+            isWorking = false
+            onChanged()
         }
     }
 }

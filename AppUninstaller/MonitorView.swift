@@ -415,7 +415,7 @@ struct AppManagerRow: View {
     
     @State private var isRunningLocal: Bool
     @State private var isSpinning = false
-    @State private var showSuccess = false
+    @State private var cleanupMessage: String?
     @State private var showCleanConfirmation = false
     
     init(app: ConsoleAppManagerView.AppViewModel, processService: ProcessService, appScanner: AppScanner, loc: LocalizationManager) {
@@ -496,16 +496,6 @@ struct AppManagerRow: View {
                 if isSpinning {
                     ProgressView().scaleEffect(0.5).frame(width: 10, height: 10)
                     Text(loc.text("清理中...", "Cleaning..."))
-                } else if showSuccess {
-                    Image(systemName: "checkmark")
-                    Text(loc.text(
-    simplifiedChinese: "完成",
-    traditionalChinese: "完成",
-    english: "Done",
-    japanese: "完了",
-    korean: "완료",
-    russian: "Готово"
-))
                 } else {
                     Image(systemName: "eraser")
                     Text(loc.text(
@@ -520,64 +510,40 @@ struct AppManagerRow: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(showSuccess ? Color.green.opacity(0.2) : Color.white.opacity(0.1))
-            .foregroundColor(showSuccess ? .green : .white)
+            .background(Color.white.opacity(0.1))
+            .foregroundColor(.white)
             .cornerRadius(6)
             .frame(width: 100)
         }
         .disabled(isSpinning)
         .buttonStyle(.plain)
         .help(loc.text("清理应用残留数据（不删除应用本身）", "Clean app data (keeps app installed)"))
-        .alert(isPresented: $showCleanConfirmation) {
-            Alert(
-                title: Text(loc.text("确认清理", "Confirm Clean")),
-                message: Text(loc.text("该操作将清理应用的所有缓存、日志和配置数据。\n应用本身（\(app.installedApp.formattedSize)）将被保留。", "This will clean all cache, logs, and config data.\nThe app itself (\(app.installedApp.formattedSize)) will be kept.")),
-                primaryButton: .destructive(Text(loc.text("确认清理", "Clean Data"))) {
-                    Task {
-                        isSpinning = true
-                        showSuccess = false
-                        
-                        // Minimum 1s delay for visual feedback
-                        let startTime = Date()
-                        
-                        if isRunningLocal, let item = app.processItem {
-                             await processService.cleanAppData(for: item)
-                             withAnimation { isRunningLocal = false }
-                        } else {
-                            // If stopped, manually scan and remove residuals
-                            let scanner = ResidualFileScanner()
-                            let files = await scanner.scanResidualFiles(for: app.installedApp)
-                            
-                             if !files.isEmpty {
-                                 for file in files { file.isSelected = true }
-                                 let appWithFiles = app.installedApp
-                                 appWithFiles.residualFiles = files
-                                 let remover = FileRemover()
-                                 _ = await remover.removeResidualFiles(of: appWithFiles, moveToTrash: true)
-                             }
-                        }
-                        
-                        // Ensure spinner shows for at least a moment
-                        let elapsed = Date().timeIntervalSince(startTime)
-                        if elapsed < 0.8 {
-                            try? await Task.sleep(nanoseconds: UInt64((0.8 - elapsed) * 1_000_000_000))
-                        }
-                        
-                        // 刷新应用大小
-                        await appScanner.refreshAppSize(for: app.installedApp)
-                        
-                        await MainActor.run {
-                            isSpinning = false
-                            showSuccess = true
-                            
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                showSuccess = false
-                            }
-                        }
+        .alert(loc.text("确认清理", "Confirm Clean"), isPresented: $showCleanConfirmation) {
+            Button(loc.text("取消", "Cancel"), role: .cancel) {}
+            Button(loc.text("移到废纸篓", "Move Data to Trash"), role: .destructive) {
+                isSpinning = true
+                Task { @MainActor in
+                    let outcome = await processService.cleanAppData(
+                        for: installedApp, process: isRunningLocal ? app.processItem : nil
+                    )
+                    if case .removed(let result, _) = outcome {
+                        appScanner.applyRemovalResult(result, to: installedApp)
+                        isRunningLocal = false
                     }
-                },
-                secondaryButton: .cancel(Text(loc.text("取消", "Cancel")))
-            )
+                    isSpinning = false
+                    cleanupMessage = outcome.message(loc)
+                }
+            }
+        } message: {
+            Text(loc.text("将把默认选中的应用数据移至废纸篓，保留应用和共享容器。清理前会强制退出运行中的应用，未保存的内容可能丢失。", "Default app data selections will move to Trash. The app and shared containers are kept. A running app will be force quit and may lose unsaved work."))
+        }
+        .alert(loc.text("清理结果", "Cleanup Result"), isPresented: Binding(
+            get: { cleanupMessage != nil },
+            set: { if !$0 { cleanupMessage = nil } }
+        )) {
+            Button(loc.text("确定", "OK")) {}
+        } message: {
+            Text(cleanupMessage ?? "")
         }
     }
     

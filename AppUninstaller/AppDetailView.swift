@@ -9,7 +9,17 @@ struct AppDetailView: View {
     
     @State private var includeApp = true
     @State private var moveToTrash = true
-    @State private var selectAll = true
+    private var selectAll: Binding<Bool> {
+        Binding(get: {
+            !app.residualFiles.isEmpty && app.residualFiles.allSatisfy(\.isSelected)
+        }, set: { selected in
+            guard !app.isScanning else { return }
+            app.objectWillChange.send()
+            for file in app.residualFiles {
+                file.isSelected = selected && ScanResultIgnoreStore.shouldInclude(file.path)
+            }
+        })
+    }
     
     var selectedFilesCount: Int {
         app.residualFiles.filter { $0.isSelected }.count
@@ -39,11 +49,6 @@ struct AppDetailView: View {
             
             // 底部操作栏
             bottomBar
-        }
-        .onChange(of: selectAll) { newValue in
-            for file in app.residualFiles {
-                file.isSelected = newValue
-            }
         }
     }
     
@@ -223,7 +228,7 @@ struct AppDetailView: View {
         VStack(spacing: 0) {
             // 列表头部
             HStack {
-                Toggle(isOn: $selectAll) {
+                Toggle(isOn: selectAll) {
                     Text(loc.L("selectAll"))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.secondaryText)
@@ -263,7 +268,7 @@ struct AppDetailView: View {
                     ForEach(FileType.allCases) { type in
                         let filesOfType = app.residualFiles.filter { $0.type == type }
                         if !filesOfType.isEmpty {
-                            FileTypeSection(type: type, files: filesOfType, loc: loc)
+                            FileTypeSection(type: type, files: filesOfType, app: app, loc: loc)
                         }
                     }
                 }
@@ -342,6 +347,7 @@ struct AppDetailView: View {
                 
                 // 删除按钮
                 Button(action: {
+                    guard !app.isScanning else { return }
                     onDelete(includeApp, moveToTrash)
                 }) {
                     HStack(spacing: 8) {
@@ -367,7 +373,7 @@ struct AppDetailView: View {
                     }
                 }
                 .buttonStyle(PrimaryButtonStyle(isDestructive: includeApp))
-                .disabled(selectedFilesCount == 0 && !includeApp)
+                .disabled(app.isScanning || (selectedFilesCount == 0 && !includeApp))
             }
             .padding(24)
             .background(Color.cardBackground)
@@ -413,6 +419,7 @@ struct StatBadge: View {
 struct FileTypeSection: View {
     let type: FileType
     let files: [ResidualFile]
+    let app: InstalledApp
     @ObservedObject var loc: LocalizationManager
     @State private var isExpanded = true
     
@@ -503,7 +510,7 @@ struct FileTypeSection: View {
             // 文件列表
             if isExpanded {
                 ForEach(files) { file in
-                    ResidualFileRow(file: file)
+                    ResidualFileRow(file: file, app: app)
                 }
             }
         }
@@ -513,11 +520,21 @@ struct FileTypeSection: View {
 // MARK: - 残留文件行
 struct ResidualFileRow: View {
     @ObservedObject var file: ResidualFile
+    let app: InstalledApp
     @State private var isHovering = false
+
+    // The detail totals observe the app; the individual rows observe the files.
+    private var selected: Binding<Bool> {
+        Binding(get: { file.isSelected }, set: { value in
+            guard !app.isScanning else { return }
+            app.objectWillChange.send()
+            file.isSelected = value && ScanResultIgnoreStore.shouldInclude(file.path)
+        })
+    }
     
     var body: some View {
         HStack(spacing: 14) {
-            Toggle(isOn: $file.isSelected) {
+            Toggle(isOn: selected) {
                 EmptyView()
             }
             .toggleStyle(CheckboxStyle())
@@ -568,7 +585,8 @@ struct ResidualFileRow: View {
             isSelected: file.isSelected,
             displayName: file.fileName,
             url: file.path,
-            onToggleSelection: { file.isSelected.toggle() }
+            onToggleSelection: { selected.wrappedValue.toggle() },
+            onIgnore: { app.residualFiles.removeAll { $0.id == file.id } }
         )
     }
 }

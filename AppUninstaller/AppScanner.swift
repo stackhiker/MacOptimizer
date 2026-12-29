@@ -170,6 +170,7 @@ class AppScanner: NSObject, ObservableObject {
         
         let name = (infoPlist["CFBundleName"] as? String) ?? url.deletingPathExtension().lastPathComponent
         let bundleIdentifier = infoPlist["CFBundleIdentifier"] as? String
+        guard !UninstallTargetPolicy.isProtectedApp(url, bundleID: bundleIdentifier) else { return nil }
         let version = infoPlist["CFBundleShortVersionString"] as? String
         
         // Get app icon using NSWorkspace for accurate icon retrieval
@@ -303,13 +304,29 @@ class AppScanner: NSObject, ObservableObject {
             await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
             return
         }
-        if let lastScan = scannedResidualApps[app.id], Date().timeIntervalSince(lastScan) < 300 { return }
+        if let lastScan = scannedResidualApps[app.id], Date().timeIntervalSince(lastScan) < 300 {
+            if !ScanResultIgnoreStore.shared.ignoredPaths.isEmpty {
+                app.residualFiles.removeAll { !ScanResultIgnoreStore.shouldInclude($0.path) }
+            }
+            return
+        }
         guard !Task.isCancelled else { return }
         app.isScanning = true
         let task = Task { @MainActor in
             let files = await self.residualScanner.scanResidualFiles(for: app)
             guard !Task.isCancelled else { return }
-            app.residualFiles = files
+            // Read the latest choices after the await. The scanner caches reference
+            // objects, so keep UI changes local to this app, not the shared cache.
+            var choices: [String: Bool] = [:]
+            for file in app.residualFiles {
+                choices[file.path.standardizedFileURL.path] = file.isSelected
+            }
+            app.residualFiles = files.compactMap { file in
+                guard ScanResultIgnoreStore.shouldInclude(file.path) else { return nil }
+                let item = ResidualFile(path: file.path, type: file.type, size: file.size)
+                item.isSelected = choices[file.path.standardizedFileURL.path] ?? file.isSelected
+                return item
+            }
             self.scannedResidualApps[app.id] = Date()
         }
         residualTasks[app.id] = task

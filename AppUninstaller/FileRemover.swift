@@ -21,15 +21,34 @@ final class FileRemover: @unchecked Sendable {
     // traversal, Trash operation or journal write runs on the main thread.
     private static let removalQueue = DispatchQueue(label: "com.macoptimizer.uninstall-removal", qos: .userInitiated)
 
+    private enum RemovalScope: Sendable {
+        case paths
+        case leftovers
+        case application(path: URL, bundleID: String?, includeApp: Bool)
+    }
+
     /// Remove the bundle first. If it cannot be removed, preserve all app data.
     func removeApp(_ app: InstalledApp, includeApp: Bool = true, moveToTrash: Bool = true) async -> RemovalResult {
-        let snapshot = await MainActor.run { () -> ([(URL, Int64)], URL?) in
+        await removeSelection(of: app, includeApp: includeApp, moveToTrash: moveToTrash, automatic: false)
+    }
+
+    func removeAutomaticResiduals(of app: InstalledApp) async -> RemovalResult {
+        await removeSelection(of: app, includeApp: false, moveToTrash: true, automatic: true)
+    }
+
+    private func removeSelection(of app: InstalledApp, includeApp: Bool,
+                                 moveToTrash: Bool, automatic: Bool) async -> RemovalResult {
+        let snapshot = await MainActor.run { () -> [(URL, Int64)] in
             var paths: [(URL, Int64)] = []
             if includeApp { paths.append((app.path, app.size)) }
-            paths.append(contentsOf: app.residualFiles.filter(\.isSelected).map { ($0.path, $0.size) })
-            return (paths, includeApp ? app.path : nil)
+            for file in app.residualFiles where file.isSelected {
+                if automatic && UninstallTargetPolicy.requiresExplicitSelection(file) { continue }
+                paths.append((file.path, file.size))
+            }
+            return paths
         }
-        return await enqueueRemoval(snapshot.0, appPath: snapshot.1, moveToTrash: moveToTrash)
+        let scope = RemovalScope.application(path: app.path, bundleID: app.bundleIdentifier, includeApp: includeApp)
+        return await enqueueRemoval(snapshot, scope: scope, moveToTrash: moveToTrash)
     }
 
     func removeResidualFiles(of app: InstalledApp, moveToTrash: Bool = true) async -> RemovalResult {
@@ -37,16 +56,20 @@ final class FileRemover: @unchecked Sendable {
     }
 
     func removePaths(_ paths: [(URL, Int64)], moveToTrash: Bool = true) async -> RemovalResult {
-        await enqueueRemoval(paths, appPath: nil, moveToTrash: moveToTrash)
+        await enqueueRemoval(paths, scope: .paths, moveToTrash: moveToTrash)
     }
 
-    private func enqueueRemoval(_ paths: [(URL, Int64)], appPath: URL?, moveToTrash: Bool) async -> RemovalResult {
+    func removeLeftovers(_ paths: [(URL, Int64)]) async -> RemovalResult {
+        await enqueueRemoval(paths, scope: .leftovers, moveToTrash: true)
+    }
+
+    private func enqueueRemoval(_ paths: [(URL, Int64)], scope: RemovalScope, moveToTrash: Bool) async -> RemovalResult {
         let cancellation = RemovalCancellation()
         return await withTaskCancellationHandler {
             if Task.isCancelled { cancellation.cancel() }
             return await withCheckedContinuation { continuation in
                 Self.removalQueue.async {
-                    continuation.resume(returning: self.removeItems(paths, appPath: appPath,
+                    continuation.resume(returning: self.removeItems(paths, scope: scope,
                         moveToTrash: moveToTrash, cancellation: cancellation))
                 }
             }
@@ -55,8 +78,22 @@ final class FileRemover: @unchecked Sendable {
         }
     }
 
-    private func removeItems(_ paths: [(URL, Int64)], appPath: URL?, moveToTrash: Bool,
+    private func removeItems(_ paths: [(URL, Int64)], scope: RemovalScope, moveToTrash: Bool,
                              cancellation: RemovalCancellation) -> RemovalResult {
+        if cancellation.isCancelled {
+            return RemovalResult(successCount: 0, totalSizeRemoved: 0, completedPaths: [],
+                                 failures: [], appRemoved: false)
+        }
+        var appPath: URL?
+        if case let .application(path, bundleID, includeApp) = scope {
+            if UninstallTargetPolicy.isProtectedApp(path, bundleID: bundleID) {
+                let failure = RemovalFailure(path: path, error: UninstallTargetPolicy.protectedError)
+                recordFailure(failure)
+                return RemovalResult(successCount: 0, totalSizeRemoved: 0, completedPaths: [],
+                                     failures: [failure], appRemoved: false)
+            }
+            if includeApp { appPath = path }
+        }
         var successCount = 0
         var totalSizeRemoved: Int64 = 0
         var completedPaths: [URL] = []
@@ -69,6 +106,24 @@ final class FileRemover: @unchecked Sendable {
             // entry per untouched path.
             if cancellation.isCancelled { break }
             do {
+                if UninstallTargetPolicy.isProtectedPath(path) {
+                    throw UninstallTargetPolicy.protectedError
+                }
+                switch scope {
+                case .application(let bundle, let id, _) where path.standardizedFileURL != appPath?.standardizedFileURL:
+                    guard ScanResultIgnoreStore.shouldInclude(path) else { continue }
+                    guard path.standardizedFileURL.path != bundle.standardizedFileURL.path,
+                          id == nil || UninstallTargetPolicy.validatedBundleID(id) != nil,
+                          UninstallTargetPolicy.isSafeResidualPath(path) else {
+                        throw UninstallTargetPolicy.invalidResidualError
+                    }
+                case .leftovers:
+                    guard ScanResultIgnoreStore.shouldInclude(path) else { continue }
+                    guard UninstallTargetPolicy.isSafeResidualPath(path), SafetyGuard.shared.isSafeToDelete(path) else {
+                        throw UninstallTargetPolicy.invalidResidualError
+                    }
+                default: break
+                }
                 if moveToTrash {
                     if let trashItem { try trashItem(path) }
                     else { try DeletionLogService.shared.trashItem(at: path, category: "AppUninstall", sizeHint: size) }
@@ -113,54 +168,89 @@ final class FileRemover: @unchecked Sendable {
         }
     }
     
-    /// 检查应用是否正在运行
+    private func runningApplication(for app: InstalledApp) -> NSRunningApplication? {
+        let bundleID = UninstallTargetPolicy.validatedBundleID(app.bundleIdentifier)
+        return NSWorkspace.shared.runningApplications.first { running in
+            running.bundleURL?.standardizedFileURL.path == app.path.standardizedFileURL.path ||
+                (bundleID != nil && running.bundleIdentifier == bundleID)
+        }
+    }
+
     func isAppRunning(_ app: InstalledApp) -> Bool {
-        let runningApps = NSWorkspace.shared.runningApplications
-        
-        // 通过Bundle ID匹配
-        if let bundleId = app.bundleIdentifier {
-            if runningApps.contains(where: { $0.bundleIdentifier == bundleId }) {
-                return true
-            }
-        }
-        
-        // 通过路径匹配
-        if runningApps.contains(where: { $0.bundleURL == app.path }) {
-            return true
-        }
-        
-        return false
+        runningApplication(for: app) != nil
     }
-    
-    /// 尝试终止应用
+
     func terminateApp(_ app: InstalledApp) -> Bool {
-        let runningApps = NSWorkspace.shared.runningApplications
-        
-        for runningApp in runningApps {
-            if runningApp.bundleIdentifier == app.bundleIdentifier || runningApp.bundleURL == app.path {
-                return runningApp.terminate()
-            }
-        }
-        
-        return false
+        guard !UninstallTargetPolicy.isProtectedApp(app.path, bundleID: app.bundleIdentifier) else { return false }
+        return runningApplication(for: app)?.terminate() ?? false
     }
-    
-    /// 强制终止应用
+
     func forceTerminateApp(_ app: InstalledApp) -> Bool {
-        let runningApps = NSWorkspace.shared.runningApplications
-        
-        for runningApp in runningApps {
-            if runningApp.bundleIdentifier == app.bundleIdentifier || runningApp.bundleURL == app.path {
-                return runningApp.forceTerminate()
-            }
-        }
-        
-        return false
+        guard !UninstallTargetPolicy.isProtectedApp(app.path, bundleID: app.bundleIdentifier) else { return false }
+        return runningApplication(for: app)?.forceTerminate() ?? false
     }
-    
+
     /// Termination uses the running application identity, without shell matching.
     func forceTerminateAppWithPrivilege(_ app: InstalledApp) async -> Bool {
         forceTerminateApp(app)
+    }
+}
+
+/// Reject OS-owned applications before touching their bundle or associated data.
+/// Other Apple apps (for example Pages) may be user-installed and are not
+/// rejected solely because their bundle identifier starts with com.apple.
+enum UninstallTargetPolicy {
+    static let protectedError = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError,
+        userInfo: [NSLocalizedDescriptionKey: "This item is protected by macOS and cannot be uninstalled here."])
+
+    static let invalidResidualError = NSError(domain: "AppUninstall", code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "Could not verify this item as application data. It was kept."])
+
+    /// Bundle identifiers become path components. Reject malformed values without
+    /// trimming or rewriting them into the identity of a different application.
+    static func validatedBundleID(_ value: String?) -> String? {
+        guard let value, !value.isEmpty, !value.hasPrefix("."), !value.hasSuffix("."),
+              !value.contains(".."), value.allSatisfy({
+                  $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".")
+              }) else { return nil }
+        return value
+    }
+
+    static func requiresExplicitSelection(_ file: ResidualFile) -> Bool {
+        file.type == .groupContainers || file.type == .developer ||
+            [".codex", ".cursor"].contains(file.path.lastPathComponent.lowercased())
+    }
+
+    static func isDirectPath(_ path: URL) -> Bool {
+        path.isFileURL && path.standardizedFileURL.path == path.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// A stale selection must never remove an entire scan root or follow a
+    /// redirected parent directory, even if the original scan was valid.
+    static func isSafeResidualPath(_ path: URL) -> Bool {
+        guard isDirectPath(path) else { return false }
+        let candidate = path.standardizedFileURL.path.lowercased()
+        let roots = ["application support", "caches", "containers", "cookies", "developer",
+                     "group containers", "httpstorages", "launchagents", "logs",
+                     "logs/diagnosticreports", "preferences", "saved application state"]
+        return candidate != "/" && candidate != "/applications" && !candidate.hasSuffix("/library") &&
+            candidate != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path.lowercased() &&
+            !roots.contains { candidate.hasSuffix("/library/" + $0) }
+    }
+
+    static func isProtectedApp(_ path: URL, bundleID: String?) -> Bool {
+        bundleID?.lowercased() == "com.apple.safari" || path.pathExtension.lowercased() != "app" ||
+            !isDirectPath(path) || isProtectedPath(path)
+    }
+
+    static func isProtectedPath(_ path: URL) -> Bool {
+        let original = path.standardizedFileURL.path.lowercased()
+        let resolved = path.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+        return [original, resolved].contains { candidate in
+            ["/applications/safari.app", "/system", "/usr", "/bin", "/sbin"].contains { root in
+                candidate == root || candidate.hasPrefix(root + "/")
+            }
+        }
     }
 }
 

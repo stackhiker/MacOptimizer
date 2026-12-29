@@ -1,6 +1,23 @@
 import SwiftUI
 import AppKit
 
+extension RemovalFailure {
+    var isPermissionFailure: Bool {
+        func matches(_ domain: String?, _ code: Int?) -> Bool {
+            guard let domain, let code else { return false }
+            switch domain {
+            case NSCocoaErrorDomain:
+                return code == NSFileReadNoPermissionError || code == NSFileWriteNoPermissionError
+            case NSPOSIXErrorDomain:
+                return code == Int(EACCES) || code == Int(EPERM)
+            default:
+                return false
+            }
+        }
+        return matches(errorDomain, errorCode) || matches(underlyingErrorDomain, underlyingErrorCode)
+    }
+}
+
 private enum UninstallerReplicaCategory: Hashable {
     case all
     case leftovers
@@ -101,6 +118,15 @@ struct UninstallerReplicaView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(failure.path.path).font(.system(.body, design: .monospaced))
                                 Text(failure.message).foregroundColor(.secondary)
+                                Text("\(failure.errorDomain) (\(failure.errorCode))")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                if failure.isPermissionFailure {
+                                    Text(localized("此项目未移除。请在 Finder 中检查访问权限。受 macOS 保护的应用不能强制卸载。",
+                                                   "This item was not removed. Check its permissions in Finder. Apps protected by macOS cannot be forcibly uninstalled."))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
                             }
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -521,7 +547,9 @@ struct UninstallerReplicaView: View {
             return "\(selectedLeftoverIDs.count) \(localized("个项目", "items")) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
         }
         let apps = appScanner.apps.filter { selectedAppIDs.contains($0.id) }
-        let size = apps.reduce(Int64(0)) { $0 + $1.size + $1.totalResidualSize }
+        let size = apps.reduce(Int64(0)) { total, app in
+            total + app.size + app.residualFiles.reduce(Int64(0)) { $0 + ($1.isSelected ? $1.size : 0) }
+        }
         return "\(apps.count) \(localized("个应用程序", "apps")) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
     }
 
@@ -533,7 +561,7 @@ struct UninstallerReplicaView: View {
         if category == .leftovers {
             return localized("选中的残留文件将移入废纸篓，并保留恢复记录。", "Selected leftovers will be moved to Trash with recovery records.")
         }
-        return localized("选中的应用程序及其关联文件将移入废纸篓；失败的项目会保留在列表中。", "Selected apps and related files will be moved to Trash; failed items remain listed.")
+        return localized("所选应用和已勾选的关联文件将移入废纸篓，未勾选的文件会保留。", "Selected apps and checked related files will be moved to Trash. Unchecked files will be kept.")
     }
 
     private func toggleApp(_ app: InstalledApp) {
@@ -610,14 +638,17 @@ struct UninstallerReplicaView: View {
         isRemoving = true
         resultFailures = []
         if category == .leftovers {
-            let targets = leftovers.filter { selectedLeftoverIDs.contains($0.id) }
+            let targets = leftovers.filter {
+                selectedLeftoverIDs.contains($0.id) && ScanResultIgnoreStore.shouldInclude($0.url) && isTrueLeftover($0)
+            }
             var success = 0
             var failed = 0
-            let result = await fileRemover.removePaths(targets.map { ($0.url, $0.size) })
+            let result = await fileRemover.removeLeftovers(targets.map { ($0.url, $0.size) })
             success = result.successCount
             failed = result.failedCount
             resultFailures = result.failures
-            leftovers.removeAll { selectedLeftoverIDs.contains($0.id) && !FileManager.default.fileExists(atPath: $0.url.path) }
+            let completed = Set(result.completedPaths.map { $0.standardizedFileURL.path })
+            leftovers.removeAll { completed.contains($0.url.standardizedFileURL.path) }
             selectedLeftoverIDs = selectedLeftoverIDs.filter { id in leftovers.contains(where: { $0.id == id }) }
             resultMessage = localized("已移除 \(success) 个项目\(failed > 0 ? "，\(failed) 个失败并已保留" : "")。", "Removed \(success) items\(failed > 0 ? "; \(failed) failed and remain listed" : "").")
         } else {
@@ -653,8 +684,10 @@ struct UninstallerReplicaView: View {
 
     @MainActor
     private func removeSingleApp(_ app: InstalledApp, includeApp: Bool, moveToTrash: Bool) async {
+        // Details have already shown the selection. An empty list is valid and
+        // must not cause another scan to add unreviewed paths after confirmation.
+        guard !app.isScanning else { return }
         isRemoving = true
-        if app.residualFiles.isEmpty { await appScanner.scanResidualFiles(for: app) }
         let result = await fileRemover.removeApp(app, includeApp: includeApp, moveToTrash: moveToTrash)
         appScanner.applyRemovalResult(result, to: app)
         resultFailures = result.failures

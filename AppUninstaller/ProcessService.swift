@@ -231,51 +231,73 @@ class ProcessService: ObservableObject {
         }
     }
 
-    /// 清理应用数据（重置应用）
-    func cleanAppData(for item: ProcessItem) async {
-        // 1. 强制退出应用
-        forceTerminateProcess(item)
-        
-        // 等待进程结束
-        try? await Task.sleep(nanoseconds: 500_000_000) // 0.5s
-        
-        // 2. 识别应用信息
-        guard let pathString = item.validationPath else {
-            return
+    /// Both shortcuts use a fresh scan. A previous selection in the uninstaller
+    /// must never opt shared containers into an automatic reset.
+    @MainActor
+    func cleanAppData(for app: InstalledApp, process: ProcessItem?,
+                      scanner: ResidualFileScanner = ResidualFileScanner(),
+                      remover: FileRemover = FileRemover()) async -> AppDataCleanupOutcome {
+        guard let id = UninstallTargetPolicy.validatedBundleID(app.bundleIdentifier) else { return .invalidTarget }
+        guard !UninstallTargetPolicy.isProtectedApp(app.path, bundleID: id) else { return .protectedApp }
+        guard !Task.isCancelled else { return .stopped }
+        let target = InstalledApp(name: app.name, path: app.path, bundleIdentifier: id, icon: app.icon, size: app.size)
+        let scanned = await scanner.scanResidualFiles(for: target)
+        guard !Task.isCancelled else { return .stopped }
+        let excluded = Set(app.residualFiles.lazy.filter { !$0.isSelected }.map { $0.path.standardizedFileURL.path })
+        target.residualFiles = scanned.filter { !excluded.contains($0.path.standardizedFileURL.path) }
+        guard target.residualFiles.contains(where: { $0.isSelected && !UninstallTargetPolicy.requiresExplicitSelection($0) }) else {
+            return .empty
         }
-        
-        let url = URL(fileURLWithPath: pathString)
-        let bundle = Bundle(url: url)
-        let bundleId = bundle?.bundleIdentifier
-        
-        // 如果没有 Bundle ID，可能无法准确找到残留文件，简单跳过或仅用名字试图扫描
-        guard let bId = bundleId else { return }
-        
-        let icon = item.icon ?? NSImage()
-        
-        // 创建临时 InstalledApp 模型用于扫描
-        let app = InstalledApp(
-            name: item.name,
-            path: url,
-            bundleIdentifier: bId,
-            icon: icon,
-            size: 0
-        )
-        
-        // 3. 扫描残留文件
-        let scanner = ResidualFileScanner()
-        let files = await scanner.scanResidualFiles(for: app)
-        
-        // 选中所有文件
-        await MainActor.run {
-            for file in files {
-                file.isSelected = true
+
+        // Recheck the live bundle and process after scanning. A name match or
+        // a recycled PID alone does not establish which app the user confirmed.
+        guard UninstallTargetPolicy.validatedBundleID(Bundle(url: target.path)?.bundleIdentifier) == id,
+              !UninstallTargetPolicy.isProtectedApp(target.path, bundleID: id) else { return .invalidTarget }
+        if let process, let running = NSRunningApplication(processIdentifier: process.pid) {
+            guard process.isApp, process.pid != ProcessInfo.processInfo.processIdentifier,
+                  running.bundleIdentifier == id,
+                  running.bundleURL?.standardizedFileURL.path == target.path.standardizedFileURL.path,
+                  running.forceTerminate() else { return .stillRunning }
+            for _ in 0..<20 where !running.isTerminated {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return .stopped }
             }
-            app.residualFiles = files
+            guard running.isTerminated else { return .stillRunning }
         }
-        
-        // 4. 删除数据 (保留应用本体)
-        let remover = FileRemover()
-        _ = await remover.removeResidualFiles(of: app, moveToTrash: true)
+        guard !Task.isCancelled else { return .stopped }
+        guard !remover.isAppRunning(target) else { return .stillRunning }
+        let result = await remover.removeAutomaticResiduals(of: target)
+        return .removed(result, stopped: Task.isCancelled)
+    }
+}
+
+enum AppDataCleanupOutcome {
+    case invalidTarget, protectedApp, stillRunning, stopped, empty
+    case removed(RemovalResult, stopped: Bool)
+
+    func message(_ loc: LocalizationManager) -> String {
+        switch self {
+        case .invalidTarget:
+            return loc.text("无法确认应用标识，已取消清理。", "Could not verify the application. Cleanup cancelled.")
+        case .protectedApp:
+            return loc.text("此应用受保护，无法清理。", "This application is protected.")
+        case .stillRunning:
+            return loc.text("无法确认应用已退出，请退出后重试。", "Could not confirm the app has quit. Quit it and try again.")
+        case .stopped:
+            return loc.text("清理已停止。", "Cleanup stopped.")
+        case .empty:
+            return loc.text("没有可自动清理的数据。", "No data eligible for automatic cleanup.")
+        case .removed(let result, let stopped):
+            if result.successCount == 0 && result.failedCount == 0 {
+                return (stopped ? Self.stopped : Self.empty).message(loc)
+            }
+            let count = result.successCount
+            var text = loc.text("已移至废纸篓 \(count) 项。", "Moved \(count) items to Trash.")
+            if let first = result.failures.first {
+                text += loc.text("失败 \(result.failedCount) 项。", " \(result.failedCount) failed.")
+                text += " " + first.path.lastPathComponent + " — " + first.message
+            }
+            if stopped { text += " " + Self.stopped.message(loc) }
+            return text
+        }
     }
 }

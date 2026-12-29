@@ -8,22 +8,24 @@ class ResidualFileScanner {
     init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.homeDirectory = homeDirectory
     }
-    private let scanCache = CacheManager<String, [ResidualFile]>(maxSizeBytes: 50 * 1024 * 1024) // 50MB cache
+    private let scanCache = CacheManager<UUID, [ResidualFile]>(maxSizeBytes: 50 * 1024 * 1024) // 50MB cache
     private let taskQueue = BackgroundTaskQueue()
 
     func invalidateCache(for app: InstalledApp) {
-        scanCache.invalidate(app.bundleIdentifier ?? app.name)
+        scanCache.invalidate(app.id)
     }
     
     /// 扫描应用的所有残留文件
     func scanResidualFiles(for app: InstalledApp) async -> [ResidualFile] {
-        let cacheKey = app.bundleIdentifier ?? app.name
-        
-        // Check cache first (5 minute TTL)
-        if let cachedFiles = scanCache.get(cacheKey) {
-            return cachedFiles
+        let bundleId = UninstallTargetPolicy.validatedBundleID(app.bundleIdentifier)
+        guard app.bundleIdentifier == nil || bundleId != nil,
+              !UninstallTargetPolicy.isProtectedApp(app.path, bundleID: bundleId) else { return [] }
+
+        // Names and installation paths can differ even for the same bundle ID.
+        if let cachedFiles = scanCache.get(app.id) {
+            return cachedFiles.filter { ScanResultIgnoreStore.shouldInclude($0.path) }
         }
-        
+
         // Perform scan on background thread
         let residualFiles: [ResidualFile] = (try? await taskQueue.enqueue { [weak self] in
             guard let self = self else { return [ResidualFile]() }
@@ -31,7 +33,6 @@ class ResidualFileScanner {
             var residualFiles: [ResidualFile] = []
             
             let appName = app.name
-            let bundleId = app.bundleIdentifier
             
             // 扫描各个位置 - batch process results
             guard !Task.isCancelled else { return [] }
@@ -53,7 +54,7 @@ class ResidualFileScanner {
             guard !Task.isCancelled else { return [] }
             residualFiles.append(contentsOf: self.scanLaunchAgents(appName: appName, bundleId: bundleId))
             guard !Task.isCancelled else { return [] }
-            residualFiles.append(contentsOf: self.scanCrashReports(appName: appName, bundleId: bundleId))
+            residualFiles.append(contentsOf: self.scanCrashReports(appName: appName))
             guard !Task.isCancelled else { return [] }
             residualFiles.append(contentsOf: self.scanDeveloper(appName: appName, bundleId: bundleId))
             guard !Task.isCancelled else { return [] }
@@ -67,9 +68,11 @@ class ResidualFileScanner {
         }) ?? []
         
         guard !Task.isCancelled else { return [] }
-        // Cache the results
-        scanCache.set(cacheKey, value: residualFiles, ttl: 300)
-        
+        for file in residualFiles where UninstallTargetPolicy.requiresExplicitSelection(file) {
+            file.isSelected = false
+        }
+        scanCache.set(app.id, value: residualFiles, ttl: 300)
+
         return residualFiles
     }
     
@@ -100,7 +103,7 @@ class ResidualFileScanner {
             
             for path in xcodePaths {
                 if Task.isCancelled { break }
-                if fileManager.fileExists(atPath: path.path) {
+                if isCandidate(path) {
                     let size = calculateSize(at: path)
                     // Determine type based on path
                     let type: FileType
@@ -165,7 +168,7 @@ class ResidualFileScanner {
         let savedStatePath = homeDirectory.appendingPathComponent("Library/Saved Application State")
         let targetPath = savedStatePath.appendingPathComponent("\(bundleId).savedState")
         
-        if fileManager.fileExists(atPath: targetPath.path) {
+        if isCandidate(targetPath) {
             let size = calculateSize(at: targetPath)
             files.append(ResidualFile(path: targetPath, type: .savedState, size: size))
         }
@@ -180,7 +183,7 @@ class ResidualFileScanner {
         let containersPath = homeDirectory.appendingPathComponent("Library/Containers")
         let targetPath = containersPath.appendingPathComponent(bundleId)
         
-        if fileManager.fileExists(atPath: targetPath.path) {
+        if isCandidate(targetPath) {
             let size = calculateSize(at: targetPath)
             files.append(ResidualFile(path: targetPath, type: .containers, size: size))
         }
@@ -194,15 +197,16 @@ class ResidualFileScanner {
         var files: [ResidualFile] = []
         let groupContainersPath = homeDirectory.appendingPathComponent("Library/Group Containers")
         
-        guard fileManager.fileExists(atPath: groupContainersPath.path) else { return files }
+        guard UninstallTargetPolicy.isDirectPath(groupContainersPath) else { return files }
         
         do {
             let contents = try fileManager.contentsOfDirectory(at: groupContainersPath, includingPropertiesForKeys: nil)
             for url in contents {
                 if Task.isCancelled { break }
-                if url.lastPathComponent.contains(bundleId) {
-                    let size = calculateSize(at: url)
-                    files.append(ResidualFile(path: url, type: .groupContainers, size: size))
+                let name = url.lastPathComponent.lowercased()
+                let id = bundleId.lowercased()
+                if (name == id || name.hasSuffix("." + id)) && isCandidate(url) {
+                    files.append(ResidualFile(path: url, type: .groupContainers, size: calculateSize(at: url)))
                 }
             }
         } catch {
@@ -233,75 +237,56 @@ class ResidualFileScanner {
     }
     
     // MARK: - 崩溃报告
-    private func scanCrashReports(appName: String, bundleId: String?) -> [ResidualFile] {
+    private func scanCrashReports(appName: String) -> [ResidualFile] {
+        let directory = homeDirectory.appendingPathComponent("Library/Logs/DiagnosticReports")
+        guard !appName.isEmpty, UninstallTargetPolicy.isDirectPath(directory),
+              let contents = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        else { return [] }
+
+        // macOS reports use App-YYYY-MM-DD-...ips or App_YYYY-MM-DD-...crash.
+        let name = appName.lowercased()
         var files: [ResidualFile] = []
-        let crashLogsPath = homeDirectory.appendingPathComponent("Library/Logs/DiagnosticReports")
-        
-        guard fileManager.fileExists(atPath: crashLogsPath.path) else { return files }
-        
-        do {
-            let contents = try fileManager.contentsOfDirectory(at: crashLogsPath, includingPropertiesForKeys: nil)
-            for url in contents {
-                if Task.isCancelled { break }
-                let fileName = url.lastPathComponent.lowercased()
-                if fileName.contains(appName.lowercased()) {
-                    let size = calculateSize(at: url)
-                    files.append(ResidualFile(path: url, type: .crashReports, size: size))
-                }
-            }
-        } catch {
-            // 忽略错误
+        for url in contents {
+            if Task.isCancelled { break }
+            guard ["ips", "crash", "hang", "spin"].contains(url.pathExtension.lowercased()) else { continue }
+            let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+            guard stem.hasPrefix(name) else { continue }
+            let suffix = String(stem.dropFirst(name.count))
+            guard suffix.isEmpty || suffix.range(of: #"^[-_]\d{4}-\d{2}-\d{2}([-_]|$)"#, options: .regularExpression) != nil,
+                  isCandidate(url) else { continue }
+            files.append(ResidualFile(path: url, type: .crashReports, size: calculateSize(at: url)))
         }
-        
         return files
     }
-    
+
     // MARK: - 通用搜索
     private func searchDirectory(_ directory: URL, appName: String, bundleId: String?, type: FileType) -> [ResidualFile] {
-        var files: [ResidualFile] = []
-        
-        guard fileManager.fileExists(atPath: directory.path) else { return files }
-        
-        do {
-            let contents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-            
-            // Process in batches to prevent memory spikes
-            let batchSize = 100
-            for batch in contents.chunked(into: batchSize) {
-                for url in batch {
-                    if Task.isCancelled { break }
-                    let fileName = url.lastPathComponent.lowercased()
-                    let fileStem = url.deletingPathExtension().lastPathComponent.lowercased()
-                    let appNameLower = appName.lowercased()
-                    let bundleIdLower = bundleId?.lowercased() ?? ""
-                    
-                    var matches = false
-                    
-                    // 匹配应用名称
-                    if fileName == appNameLower || fileStem == appNameLower {
-                        matches = true
-                    }
-                    
-                    // 匹配Bundle ID
-                    if !bundleIdLower.isEmpty && fileName.contains(bundleIdLower) {
-                        matches = true
-                    }
-                    
-                    // 移除危险的 Bundle ID 组件拆分匹配
-                    // 原逻辑会将 com.apple.safari 拆分为 apple 并匹配所有包含 apple 的文件，极其危险
-                    // 仅保留完整的 Bundle ID 匹配和应用名称匹配
-                    
-                    if matches {
-                        let size = calculateSize(at: url)
-                        files.append(ResidualFile(path: url, type: type, size: size))
-                    }
-                }
-            }
-        } catch {
-            // 忽略错误
+        guard UninstallTargetPolicy.isDirectPath(directory),
+              let contents = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
+                                                                  options: [.skipsHiddenFiles]) else { return [] }
+
+        // Only strip known file extensions. A dotted suffix can identify an
+        // entirely separate app (for example test.fixture.Pro or Fixture.Pro).
+        let extensions: [String]
+        switch type {
+        case .preferences, .launchAgents: extensions = [".plist"]
+        case .cookies: extensions = [".binarycookies", ".cookies"]
+        case .logs: extensions = [".log"]
+        default: extensions = []
         }
-        
+        let names = [appName, bundleId].compactMap { $0?.lowercased() }.filter { !$0.isEmpty }
+        let candidates = Set(names.flatMap { name in [name] + extensions.map { name + $0 } })
+        var files: [ResidualFile] = []
+        for url in contents {
+            if Task.isCancelled { break }
+            guard candidates.contains(url.lastPathComponent.lowercased()), isCandidate(url) else { continue }
+            files.append(ResidualFile(path: url, type: type, size: calculateSize(at: url)))
+        }
         return files
+    }
+
+    private func isCandidate(_ url: URL) -> Bool {
+        fileManager.fileExists(atPath: url.path) && UninstallTargetPolicy.isSafeResidualPath(url)
     }
 
     /// Some Electron/Chromium apps keep their largest user data in a vendor or
@@ -335,7 +320,7 @@ class ResidualFileScanner {
         }
 
         return paths.compactMap { url, type in
-            guard fileManager.fileExists(atPath: url.path) else { return nil }
+            guard isCandidate(url) else { return nil }
             return ResidualFile(path: url, type: type, size: calculateSize(at: url))
         }
     }
