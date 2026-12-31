@@ -540,45 +540,15 @@ struct SpaceLensView: View {
                 }
                 .padding(.bottom, 60)
             }
-            .onChange(of: scanner.rootNode) { newNode in
-                if let root = newNode {
-                    self.currentNode = root
-                    self.navigationStack = []
-                    self.forwardNavigationStack = []
-                    self.focusedNodeID = root.children.first?.id
-                    
-                    // Play sound and wait before showing results
-                    playScanCompleteSound {
-                        withAnimation {
-                            self.viewState = 2
-                        }
-                    }
-                }
-            }
         }
     }
-    
-    func playScanCompleteSound(completion: @escaping () -> Void) {
-        guard let soundURL = Bundle.main.url(forResource: "CleanDidFinish", withExtension: "m4a") else {
-            completion()
-            return
-        }
-        
-        do {
-            audioPlayer = try AVAudioPlayer(contentsOf: soundURL)
-            audioPlayer?.play()
-            
-            // Wait for duration
-            let duration = audioPlayer?.duration ?? 0
-            DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
-                completion()
-            }
-        } catch {
-            print("Failed to play sound: \(error)")
-            completion()
-        }
+
+    private func playScanCompleteSound() {
+        guard let url = Bundle.main.url(forResource: "CleanDidFinish", withExtension: "m4a") else { return }
+        audioPlayer = try? AVAudioPlayer(contentsOf: url)
+        audioPlayer?.play()
     }
-    
+
     // MARK: - Results View
     var resultsView: some View {
         GeometryReader { geometry in
@@ -614,28 +584,31 @@ struct SpaceLensView: View {
                     }
                 }
 
-                CleanMyMacBottomActionSlot {
-                    CleanMyMacBottomActionCluster(accessoryOffset: CGSize(width: 82, height: 0)) {
-                        Button(action: prepareForRemoval) {
-                            CleanMyMacActionOrb(
-                                title: loc.text("移除", "Remove"),
-                                gradient: LinearGradient(
-                                    colors: [Color.white.opacity(selectedSize == 0 ? 0.04 : 0.14), Color.black.opacity(0.12)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                glowColor: Color(red: 0.31, green: 0.84, blue: 0.76),
-                                ringColor: Color(red: 0.31, green: 0.84, blue: 0.76),
-                                disabled: selectedSize == 0
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(selectedSize == 0 || isRemoving)
-                    } accessory: {
-                        if selectedSize > 0 {
-                            Text(ByteCountFormatter.string(fromByteCount: selectedSize, countStyle: .file))
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(.white.opacity(0.72))
+                if !scanner.isScanning {
+                    let selectedSize = self.selectedSize
+                    CleanMyMacBottomActionSlot {
+                        CleanMyMacBottomActionCluster(accessoryOffset: CGSize(width: 82, height: 0)) {
+                            Button(action: prepareForRemoval) {
+                                CleanMyMacActionOrb(
+                                    title: loc.text("移除", "Remove"),
+                                    gradient: LinearGradient(
+                                        colors: [Color.white.opacity(selectedSize == 0 ? 0.04 : 0.14), Color.black.opacity(0.12)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    glowColor: Color(red: 0.31, green: 0.84, blue: 0.76),
+                                    ringColor: Color(red: 0.31, green: 0.84, blue: 0.76),
+                                    disabled: selectedSize == 0
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(selectedSize == 0 || isRemoving)
+                        } accessory: {
+                            if selectedSize > 0 {
+                                Text(ByteCountFormatter.string(fromByteCount: selectedSize, countStyle: .file))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.72))
+                            }
                         }
                     }
                 }
@@ -658,27 +631,47 @@ struct SpaceLensView: View {
 
     private var resultsHeader: some View {
         HStack {
-            Button {
-                resetToLanding()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.left")
-                    Text(loc.text("重新开始", "Start Over"))
+            if scanner.isScanning {
+                Button(loc.text("停止", "Stop"), action: stopScan)
+                    .buttonStyle(.bordered)
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(loc.text("已扫描 \(scanner.scannedItems) 项", "Scanned \(scanner.scannedItems) items"))
+                        Text(ByteCountFormatter.string(fromByteCount: scanner.totalSize, countStyle: .file))
+                    }
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    Text(scanner.currentPath)
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.65))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.white.opacity(0.68))
+                // The top-right corner is occupied by the assistant button.
+                Spacer(minLength: 160)
+            } else {
+                Button {
+                    resetToLanding()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.left")
+                        Text(loc.text("重新开始", "Start Over"))
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white.opacity(0.68))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text(loc.text("空间透镜", "Space Lens"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.58))
+
+                Spacer()
+
+                Color.clear.frame(width: 74, height: 1)
             }
-            .buttonStyle(.plain)
-
-            Spacer()
-
-            Text(loc.text("空间透镜", "Space Lens"))
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white.opacity(0.58))
-
-            Spacer()
-
-            Color.clear.frame(width: 74, height: 1)
         }
         .padding(.horizontal, 17)
         .frame(height: 52)
@@ -701,7 +694,8 @@ struct SpaceLensView: View {
                         FileListRow(
                             node: child,
                             isFocused: focusedNodeID == child.id,
-                            isRemovable: isRemovableNode(child),
+                            isRemovable: !scanner.isScanning && !child.sizePending && isRemovableNode(child),
+                            isScanning: scanner.isScanning,
                             onFocus: { focusedNodeID = child.id },
                             onEnter: { enterNode(child) },
                             onIgnore: { ignoreNode(child) }
@@ -803,7 +797,8 @@ struct SpaceLensView: View {
     }
 
     private func packedBubbleChart(for node: FileNode, size: CGSize) -> some View {
-        let placements = packedPlacements(for: Array(node.children.prefix(14)), in: size)
+        let measured = node.children.lazy.filter { !$0.sizePending || $0.size > 0 }
+        let placements = packedPlacements(for: Array(measured.prefix(14)), in: size)
         let diameter = max(1, min(size.width - 30, size.height - 28))
 
         return ZStack {
@@ -956,13 +951,20 @@ struct SpaceLensView: View {
         scanTask = Task { @MainActor in
             let operation = OperationCenter.shared.begin(title: loc.text("空间透镜扫描", "Space Lens Scan")) {
                 guard contentRequestID == requestID else { return }
-                scanTask?.cancel()
-                scanner.stopScan()
+                stopScan()
             }
-            await scanner.scan(targetURL: path)
-            let stopped = Task.isCancelled || scanner.rootNode == nil
+            await scanner.scan(targetURL: path) { root in
+                guard contentRequestID == requestID else { return }
+                currentNode = root
+                navigationStack = []
+                forwardNavigationStack = []
+                focusedNodeID = root.children.first?.id
+                viewState = 2
+            }
+            let stopped = Task.isCancelled || scanner.rootNode == nil || contentRequestID != requestID
             OperationCenter.shared.finish(id: operation, state: stopped ? .cancelled : (scanner.inaccessiblePaths.isEmpty ? .completed : .failed),
                 detail: stopped ? loc.text("扫描已停止", "Scan stopped") : loc.text("无法访问 \(scanner.inaccessiblePaths.count) 个路径", "\(scanner.inaccessiblePaths.count) inaccessible paths"))
+            if !stopped { playScanCompleteSound() }
         }
         withAnimation {
             viewState = 1
@@ -970,9 +972,7 @@ struct SpaceLensView: View {
     }
     
     func stopScan() {
-        scanTask?.cancel()
-        scanner.stopScan()
-        viewState = 0
+        resetToLanding()
     }
     
     func selectFolder() {
@@ -1023,6 +1023,7 @@ struct SpaceLensView: View {
     }
 
     private func activateNode(_ node: FileNode) {
+        scanner.prioritize(node)
         currentNode = node
         focusedNodeID = node.children.first?.id
 
@@ -1077,7 +1078,7 @@ struct SpaceLensView: View {
         // Collect selected items from current node's children
         // We only support removing what is visible/selected in the list or the node itself?
         // Usually, deletion operates on the selected checkboxes in the list.
-        guard let current = currentNode else { return }
+        guard !scanner.isScanning, let current = currentNode else { return }
         
         // Find visible children that are selected
         let selected = current.children.filter { $0.isSelected }
@@ -1092,7 +1093,7 @@ struct SpaceLensView: View {
     }
     
     func deleteSelectedItems() {
-        guard !isRemoving else { return }
+        guard !scanner.isScanning, !isRemoving else { return }
         isRemoving = true
         let targets = itemsToRemove
         let owner = currentNode
@@ -1160,11 +1161,29 @@ struct FileListRow: View {
     @ObservedObject var node: FileNode
     let isFocused: Bool
     let isRemovable: Bool
+    let isScanning: Bool
     let onFocus: () -> Void
     let onEnter: () -> Void
     let onIgnore: () -> Void
     
     var body: some View {
+        if isScanning {
+            row
+        } else {
+            row
+                .scanResultContextMenu(
+                    isSelected: node.isSelected,
+                    displayName: node.name,
+                    url: node.url,
+                    onToggleSelection: {
+                        if isRemovable { node.isSelected.toggle() }
+                    },
+                    onIgnore: onIgnore
+                )
+        }
+    }
+
+    private var row: some View {
         HStack(spacing: 8) {
             if isRemovable {
                 CleanMyMacSelectionButton(rowHeight: 55) {
@@ -1201,7 +1220,7 @@ struct FileListRow: View {
                     .foregroundColor(.white.opacity(0.90))
                     .lineLimit(1)
 
-                if node.isDirectory {
+                if node.isDirectory && (!node.sizePending || node.childrenLoaded) {
                     Text("\(node.itemCount) \(LocalizationManager.shared.text("项", "items"))")
                         .font(.system(size: 10))
                         .foregroundColor(.white.opacity(0.42))
@@ -1210,7 +1229,10 @@ struct FileListRow: View {
 
             Spacer(minLength: 4)
 
-            Text(node.formattedSize)
+            Text(node.sizePending && node.size == 0 ? LocalizationManager.shared.text(
+                simplifiedChinese: "计算中…", traditionalChinese: "計算中…", english: "Calculating…",
+                japanese: "計算中…", korean: "계산 중…", russian: "Подсчёт…"
+            ) : node.formattedSize)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(.white.opacity(0.82))
 
@@ -1238,14 +1260,5 @@ struct FileListRow: View {
                 onFocus()
             }
         }
-        .scanResultContextMenu(
-            isSelected: node.isSelected,
-            displayName: node.name,
-            url: node.url,
-            onToggleSelection: {
-                if isRemovable { node.isSelected.toggle() }
-            },
-            onIgnore: onIgnore
-        )
     }
 }

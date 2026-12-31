@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Darwin
 
 // MARK: - File Node Model
 class FileNode: Identifiable, ObservableObject, Hashable {
@@ -7,6 +8,7 @@ class FileNode: Identifiable, ObservableObject, Hashable {
     let url: URL
     let name: String
     @Published var size: Int64
+    @Published var sizePending = false
     let isDirectory: Bool
     @Published var children: [FileNode] = []
     @Published var childrenLoaded: Bool
@@ -33,7 +35,7 @@ class FileNode: Identifiable, ObservableObject, Hashable {
     }
     
     var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        (sizePending ? "≥ " : "") + ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 
     var itemCount: Int {
@@ -54,421 +56,322 @@ class SpaceLensScanner: ObservableObject {
     @Published var rootNode: FileNode?
     @Published var isScanning = false
     @Published var scanProgress: Double = 0
-    @Published var currentPath: String = ""
+    @Published var currentPath = ""
     @Published var totalSize: Int64 = 0
+    @Published private(set) var scannedItems = 0
     @Published private(set) var inaccessiblePaths: [String] = []
-    
-    private let scanStateLock = NSLock()
-    private var activeScanID: UUID?
-    private var contentGeneration = UUID()
-    private var directorySizes: [String: Int64] = [:]
-    private var coverageIssues = Set<String>()
-    
-    func stopScan() {
-        scanStateLock.withLock { activeScanID = nil; contentGeneration = UUID() }
+
+    private var index = SpaceLensIndex()
+    private var pending = Set<FileNode>()
+
+    @MainActor func stopScan() {
+        index.cancel()
+        index = SpaceLensIndex()
+        pending.removeAll()
+        rootNode = nil
+        if isScanning {
+            totalSize = 0
+            scannedItems = 0
+            scanProgress = 0
+            isScanning = false
+        }
+    }
+
+    @MainActor func scan(targetURL: URL? = nil, onReady: ((FileNode) -> Void)? = nil) async {
+        guard !Task.isCancelled else { return }
+        stopScan()
+        let work = SpaceLensIndex(ignored: ScanResultIgnoreStore.shared.ignoredPaths)
+        index = work
+        isScanning = true
+        scanProgress = 0
+        totalSize = 0
+        scannedItems = 0
+        inaccessiblePaths = []
+        let url = targetURL ?? FileManager.default.homeDirectoryForCurrentUser
+        currentPath = url.path
+
+        // A shallow listing is enough to start browsing. Don't wait for any subtree.
+        let listing = await work.list(url, isRoot: true)
+        guard index === work, isScanning else { return }
+        guard !Task.isCancelled else { stopScan(); return }
+        let root = FileNode(url: url, name: FileManager.default.displayName(atPath: url.path),
+                            size: listing.bytes, isDirectory: true)
+        attach(listing.nodes, to: root)
+        scannedItems = listing.count
+        totalSize = listing.bytes
+        rootNode = root
+        onReady?(root)
+
+        let updates = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, index === work, isScanning else { return }
+                update(root, initial: listing, work: work)
+            }
+        }
+        await work.measure(listing.directories, prefetch: true)
+        updates.cancel()
+        guard index === work, isScanning else { return }
+        guard !Task.isCancelled else { stopScan(); return }
+        update(root, initial: listing, work: work)
+        inaccessiblePaths = work.issues
+        scanProgress = 1
         isScanning = false
     }
-    
-    func scan(targetURL: URL? = nil) async {
-        guard !Task.isCancelled else { return }
-        let scanID = UUID()
-        scanStateLock.withLock { activeScanID = scanID; contentGeneration = scanID; directorySizes = [:]; coverageIssues = [] }
 
-        await MainActor.run {
-            self.isScanning = true
-            self.scanProgress = 0
-            self.totalSize = 0
-            self.rootNode = nil
-            self.inaccessiblePaths = []
+    @MainActor private func update(_ root: FileNode, initial: SpaceLensIndex.Listing, work: SpaceLensIndex) {
+        let progress = work.progress
+        totalSize = initial.bytes + progress.bytes
+        scannedItems = initial.count + progress.count
+        root.size = totalSize
+        if !progress.path.isEmpty { currentPath = progress.path }
+        resolvePending()
+    }
+
+    @MainActor func prioritize(_ node: FileNode) {
+        if isScanning { index.prioritize(node.url.path) }
+    }
+
+    @MainActor private func attach(_ children: [FileNode], to node: FileNode) {
+        for child in children {
+            child.parent = node
+            if child.sizePending { pending.insert(child) }
         }
-        
-        // Default to Home if no URL provided, though UI usually provides one.
-        let startURL = targetURL ?? FileManager.default.homeDirectoryForCurrentUser
-        let root = FileNode(
-            url: startURL,
-            name: Self.displayName(for: startURL),
-            size: 0,
-            isDirectory: true,
-            childrenLoaded: true
-        )
-        
-        // Parallelize scanning for the immediate children of the startURL
-        // This ensures that "Users/name" scan is fast because "Documents", "Library", etc. run in parallel.
-        
-        // Always enumerate the selected URL. The startup disk, external volumes and
-        // custom folders therefore all reflect the Mac's current filesystem instead
-        // of a baked-in list of common directories.
-        let topLevelURLs = readableChildren(of: startURL, generation: scanID)
-        root.itemCountHint = topLevelURLs.count
-        
-        // Bound root traversal rather than starting a worker for every child.
-        for start in stride(from: 0, to: topLevelURLs.count, by: 4) {
-            guard isScanActive(scanID), !Task.isCancelled else { break }
-            let batch = Array(topLevelURLs[start..<min(start + 4, topLevelURLs.count)])
-            await withTaskGroup(of: FileNode?.self) { group in
-                for url in batch where url.standardizedFileURL != startURL.standardizedFileURL {
-                    group.addTask {
-                        guard self.isScanActive(scanID), !Task.isCancelled,
-                              ScanResultIgnoreStore.shouldInclude(url), !Self.shouldSkipFilesystemNode(url) else { return nil }
-                        return await self.scanDirectory(url, depth: 0, scanID: scanID)
+        node.children = children
+        node.childrenLoaded = true
+    }
+
+    // Preserve the actual objects the user navigated into while the scan was running.
+    @MainActor private func resolvePending() {
+        var changed = Set<FileNode>()
+        var queue = Array(pending)
+        while let node = queue.popLast() {
+            guard let summary = index.summary(node.url.path) else { continue }
+            if node.size != summary.bytes {
+                node.size = summary.bytes
+                if let parent = node.parent { changed.insert(parent) }
+            }
+            guard summary.complete else { continue }
+            pending.remove(node)
+            node.sizePending = false
+            node.itemCountHint = summary.count
+            if node.isDirectory, !node.childrenLoaded, let children = summary.children {
+                attach(children, to: node)
+                queue.append(contentsOf: children.filter(\.sizePending))
+            }
+        }
+        for parent in changed { parent.children.sort { $0.size > $1.size } }
+    }
+
+    @MainActor func loadChildren(for node: FileNode) async {
+        guard !Task.isCancelled, node.isDirectory, !node.childrenLoaded else { return }
+        let work = index
+        let listing = await work.list(node.url)
+        guard !Task.isCancelled, index === work, !work.cancelled, !node.childrenLoaded else { return }
+
+        // An active walk owns all recursive work. After explicit invalidation only,
+        // rebuild missing summaries rather than re-reading cached subtrees.
+        if !isScanning {
+            let missing = listing.directories.filter { work.summary($0) == nil }
+            if !missing.isEmpty { await work.measure(missing, prefetch: false) }
+        }
+        guard !Task.isCancelled, index === work, !work.cancelled, !node.childrenLoaded else { return }
+        attach(listing.nodes, to: node)
+        resolvePending()
+        inaccessiblePaths = work.issues
+    }
+
+    @MainActor func invalidateCachedSizes() {
+        stopScan()
+        index = SpaceLensIndex(ignored: ScanResultIgnoreStore.shared.ignoredPaths)
+    }
+}
+
+/// One index per scan. Workers read metadata only, never file contents. UI nodes are
+/// created only for visible listings and a bounded preview of the first two levels.
+private final class SpaceLensIndex: @unchecked Sendable {
+    struct Listing {
+        var directories: [String] = []
+        var nodes: [FileNode] = []
+        var bytes: Int64 = 0
+        var count = 0
+    }
+
+    struct Summary {
+        let bytes: Int64
+        let count: Int
+        let children: [FileNode]?
+        var complete = true
+    }
+
+    private let lock = NSLock()
+    private let ignoredNames: Set<String>
+    private var stopped = false
+    private var sizes: [String: Summary] = [:]
+    private var active: [String: Folder] = [:]
+    private var priorityPath: String?
+    private var failures = Set<String>()
+    private var totals = (bytes: Int64(0), count: 0, path: "")
+
+    init(ignored: Set<String> = []) {
+        ignoredNames = Set(ignored.map { ($0 as NSString).lastPathComponent })
+    }
+
+    var cancelled: Bool { lock.withLock { stopped } }
+    func cancel() { lock.withLock { stopped = true } }
+    var issues: [String] { lock.withLock { Array(failures) }.sorted() }
+    var progress: (bytes: Int64, count: Int, path: String) { lock.withLock { totals } }
+    func prioritize(_ path: String) { lock.withLock { priorityPath = path } }
+
+    private func takePriority() -> String? {
+        lock.withLock {
+            defer { priorityPath = nil }
+            return priorityPath
+        }
+    }
+
+    func summary(_ path: String) -> Summary? {
+        lock.withLock {
+            if let item = active[path] {
+                return Summary(bytes: item.bytes, count: item.count, children: nil, complete: false)
+            }
+            return sizes[path]
+        }
+    }
+
+    // Only the task-group owner mutates the parent chain. A folder is complete
+    // when its last child finishes, so no global path sort or second walk is needed.
+    private final class Folder {
+        let path: String
+        let parent: Folder?
+        var outstanding = 0
+        var bytes: Int64 = 0
+        var count = 0
+        var children: [FileNode]?
+
+        init(_ path: String, parent: Folder? = nil) {
+            self.path = path
+            self.parent = parent
+        }
+    }
+
+    func measure(_ directories: [String], prefetch: Bool) async {
+        var stack = directories.map { Folder($0) }
+        var budget = prefetch ? 2048 : 0
+        await withTaskGroup(of: (Folder, Listing).self) { group in
+            var running = 0
+            while !Task.isCancelled && !cancelled {
+                // Reorder outstanding work only when the user changes folders.
+                if let preferred = takePriority() {
+                    let prefix = preferred + "/"
+                    _ = stack.partition {
+                        $0.path == preferred || $0.path.hasPrefix(prefix) || preferred.hasPrefix($0.path + "/")
                     }
                 }
-                for await node in group {
-                    guard self.isScanActive(scanID), !Task.isCancelled else { group.cancelAll(); continue }
-                    guard let node else { continue }
-                    root.children.append(node)
-                    node.parent = root
-                    root.size += node.size
-                    await MainActor.run {
-                        guard self.isScanActive(scanID) else { return }
-                        self.totalSize = root.size
-                        self.currentPath = node.name
+                while running < 4, let folder = stack.popLast() {
+                    let limit = folder.parent?.parent == nil ? min(128, budget) : 0
+                    group.addTask(priority: .utility) {
+                        (folder, self.read(folder.path, limit: limit))
+                    }
+                    running += 1
+                }
+                guard let (folder, listing) = await group.next() else { break }
+                running -= 1
+                guard !Task.isCancelled, !cancelled else { break }
+                folder.count = listing.count
+                folder.outstanding = listing.directories.count
+                if listing.count == listing.nodes.count, budget >= listing.count {
+                    folder.children = listing.nodes.sorted { $0.size > $1.size }
+                    budget -= listing.count
+                }
+                for path in listing.directories { stack.append(Folder(path, parent: folder)) }
+                lock.withLock {
+                    totals.bytes += listing.bytes
+                    totals.count += listing.count
+                    totals.path = folder.path
+                    // Each listing contributes only its direct files. Expose partial
+                    // totals for large ancestors while deeper directories are pending.
+                    if folder.outstanding > 0 { active[folder.path] = folder }
+                    var ancestor: Folder? = folder
+                    while let item = ancestor {
+                        item.bytes += listing.bytes
+                        ancestor = item.parent
+                    }
+                    var completed: Folder? = folder
+                    while let item = completed, item.outstanding == 0 {
+                        active[item.path] = nil
+                        sizes[item.path] = Summary(bytes: item.bytes, count: item.count, children: item.children)
+                        item.parent?.outstanding -= 1
+                        completed = item.parent
                     }
                 }
             }
+            group.cancelAll()
         }
+    }
 
-        // Sort children by size
-        root.children.sort { $0.size > $1.size }
-        root.itemCountHint = root.children.count
-        
-        await MainActor.run {
-            guard self.isScanActive(scanID) else { return }
-            guard !Task.isCancelled else {
-                self.isScanning = false
-                self.finishScan(scanID)
-                return
+    func list(_ url: URL, isRoot: Bool = false) async -> Listing {
+        var listing = read(url.path, limit: .max, isRoot: isRoot)
+        listing.nodes.sort { $0.size > $1.size }
+        return listing
+    }
+
+    private static let skipped: Set<String> = ["/Volumes", "/dev", "/net", "/home", "/cores", "/.vol", "/System/Volumes"]
+
+    private func recordFailure(_ path: String) {
+        lock.withLock { _ = failures.insert(path) }
+    }
+
+    private func read(_ path: String, limit: Int, isRoot: Bool = false) -> Listing {
+        var result = Listing()
+        guard path != "/System/Volumes", !path.hasPrefix("/System/Volumes/") else { return result }
+        // The selected root may be an alias such as /tmp. Never follow links below it.
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (isRoot ? 0 : O_NOFOLLOW))
+        guard fd >= 0 else { recordFailure(path); return result }
+        guard let handle = fdopendir(fd) else { close(fd); recordFailure(path); return result }
+        defer { closedir(handle) }
+        let prefix = path == "/" ? "/" : path + "/"
+        let checkMounts = path == "/" || path == "/System"
+        var visited = 0
+        while true {
+            if visited % 128 == 0 && (Task.isCancelled || cancelled) { return result }
+            visited += 1
+            errno = 0
+            guard let entry = readdir(handle) else {
+                if errno != 0 { recordFailure(path) }
+                break
             }
-            self.rootNode = root
-            self.isScanning = false
-            self.scanProgress = 1.0
-            self.inaccessiblePaths = self.scanStateLock.withLock { Array(self.coverageIssues).sorted() }
-            self.finishScan(scanID)
-        }
-    }
-    
-    /// Loads one real directory level when the user enters a node whose children
-    /// were intentionally omitted during the initial size scan.
-    func loadChildren(for node: FileNode) async {
-        guard node.isDirectory, !node.childrenLoaded else { return }
-
-        let generation = scanStateLock.withLock { contentGeneration }
-        let urls = readableChildren(of: node.url, generation: generation)
-        var loadedChildren: [FileNode] = []
-        let batchSize = 8
-
-        for batchStart in stride(from: 0, to: urls.count, by: batchSize) {
-            guard !Task.isCancelled, isCurrentContent(generation) else { return }
-            let batchEnd = min(batchStart + batchSize, urls.count)
-            let batch = Array(urls[batchStart..<batchEnd])
-
-            await withTaskGroup(of: FileNode?.self) { group in
-                for url in batch {
-                    group.addTask {
-                        await self.makeLazyChildNode(for: url, generation: generation)
-                    }
+            var info = stat()
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { bytes -> String? in
+                let raw = UnsafeRawPointer(bytes).assumingMemoryBound(to: CChar.self)
+                guard let name = String(validatingUTF8: raw) else { recordFailure(path); return nil }
+                guard name != ".", name != ".." else { return nil }
+                guard fstatat(fd, raw, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    recordFailure(prefix + name)
+                    return nil
                 }
-
-                for await child in group {
-                    if let child { loadedChildren.append(child) }
-                }
+                return name
             }
-        }
-
-        loadedChildren.sort { $0.size > $1.size }
-        let finalChildren = loadedChildren
-        await MainActor.run {
-            guard !Task.isCancelled, self.isCurrentContent(generation) else { return }
-            self.inaccessiblePaths = self.scanStateLock.withLock { Array(self.coverageIssues).sorted() }
-            node.children = finalChildren
-            node.itemCountHint = finalChildren.count
-            node.childrenLoaded = true
-            for child in finalChildren { child.parent = node }
-        }
-    }
-
-    // Recursive scan with a depth limit for retained UI nodes. Size calculation
-    // still visits deeper files; their immediate nodes are created lazily.
-    private func scanDirectory(_ url: URL, depth: Int, scanID: UUID) async -> FileNode? {
-        guard isScanActive(scanID), !Task.isCancelled else { return nil }
-        
-        let fileManager = FileManager.default
-        if Self.shouldSkipFilesystemNode(url) { return nil }
-
-        if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
-           values.isSymbolicLink == true {
-            let attrs = try? fileManager.attributesOfItem(atPath: url.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            return FileNode(
-                url: url,
-                name: Self.displayName(for: url),
-                size: size,
-                isDirectory: false
-            )
-        }
-
-        var isDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
-            // It's a file passed as a directory? or doesn't exist.
-            // If it's a file, make a node.
-            if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-               let size = attrs[.size] as? Int64 {
-                return FileNode(url: url, name: Self.displayName(for: url), size: size, isDirectory: false)
+            guard let name else { continue }
+            if checkMounts && Self.skipped.contains(prefix + name) { continue }
+            if ignoredNames.contains(name), !ScanResultIgnoreStore.shouldInclude(URL(fileURLWithPath: prefix + name)) { continue }
+            let type = info.st_mode & S_IFMT
+            let directory = type == S_IFDIR
+            // Darwin reports allocated blocks in 512-byte units, including sparse files.
+            let bytes = type == S_IFREG ? Int64(info.st_blocks) * 512 : 0
+            if directory { result.directories.append(prefix + name) }
+            result.bytes += bytes
+            result.count += 1
+            guard result.count <= limit else {
+                if !result.nodes.isEmpty { result.nodes.removeAll() }
+                continue
             }
-            return nil
+            let url = URL(fileURLWithPath: prefix + name, isDirectory: directory)
+            let package = directory && !isRoot && (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true
+            let node = FileNode(url: url, name: name, size: bytes, isDirectory: directory && !package)
+            node.sizePending = directory
+            result.nodes.append(node)
         }
-        
-        let node = FileNode(
-            url: url,
-            name: Self.displayName(for: url),
-            size: 0,
-            isDirectory: true
-        )
-
-        // Include hidden files: options: []
-        guard let rawItems = try? fileManager.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: [
-                .fileSizeKey,
-                .fileAllocatedSizeKey,
-                .totalFileAllocatedSizeKey,
-                .isDirectoryKey,
-                .isPackageKey,
-                .isSymbolicLinkKey
-            ],
-            options: []
-        ) else {
-            recordCoverageIssue(url, generation: scanID)
-            node.childrenLoaded = true
-            return node
-        }
-
-        let items = rawItems.filter {
-            ScanResultIgnoreStore.shouldInclude($0) && !Self.shouldSkipFilesystemNode($0)
-        }
-        node.itemCountHint = items.count
-        node.childrenLoaded = depth < 2 || items.isEmpty
-        
-        var directorySize: Int64 = 0
-        
-        // Optimization: Don't build FULL tree for very deep levels if not needed immediately?
-        // But for visualization we kind of need it. 
-        // We can limit depth for "Detailed Nodes" but keep "Size" calculation?
-        // Actually, just calculating size of children is enough.
-        
-        for item in items {
-            guard isScanActive(scanID), !Task.isCancelled else { break }
-            // Check if package
-            let resourceValues = try? item.resourceValues(forKeys: [
-                .isDirectoryKey,
-                .isPackageKey,
-                .isSymbolicLinkKey,
-                .fileSizeKey,
-                .fileAllocatedSizeKey,
-                .totalFileAllocatedSizeKey
-            ])
-            let isPackage = resourceValues?.isPackage ?? false
-            let isDirectory = (resourceValues?.isDirectory ?? false)
-                && !(resourceValues?.isSymbolicLink ?? false)
-            
-            if isDirectory && !isPackage {
-                // If depth < 2, we recurse to build children nodes.
-                // If depth >= 2, maybe we just calculate size to save memory?
-                // Visualizer needs immediate children. When user clicks, we can scan deeper?
-                // "Lazy Loading" is best for Space Lens.
-                // Approach: Scan 2 levels deep. Then calculate remaining size?
-                // NO, we need TOTAL size. 
-                // Let's recursively scan but maybe only keep `children` for top levels in memory?
-                // No, Mac apps usually scan everything.
-                
-                // For this implementation, let's scan 3-4 levels deep efficiently? 
-                // Alternatively, define a "Fast Scan" that just sums sizes for deep folders without creating FileNodes for every single file.
-                
-                if depth < 2 { // Build tree for top levels
-                    if let childParams = await scanDirectory(item, depth: depth + 1, scanID: scanID) {
-                        node.children.append(childParams)
-                        childParams.parent = node
-                        directorySize += childParams.size
-                    }
-                } else {
-                    // Just calculate size
-                    directorySize += await fastFolderSize(item, scanID: scanID)
-                }
-                
-                if depth == 0 {
-                    await MainActor.run {
-                        guard self.isScanActive(scanID) else { return }
-                        self.currentPath = item.path
-                    }
-                }
-                
-            } else {
-                let size = allocatedSize(from: resourceValues)
-                directorySize += size
-                // Only add file nodes at top levels to avoid 1M objects
-                if depth < 2 {
-                    let fileNode = FileNode(
-                        url: item,
-                        name: Self.displayName(for: item),
-                        size: size,
-                        isDirectory: false
-                    )
-                    fileNode.parent = node
-                    node.children.append(fileNode)
-                }
-            }
-        }
-        
-        scanStateLock.withLock { if contentGeneration == scanID { directorySizes[url.standardizedFileURL.path] = directorySize } }
-        node.size = directorySize
-        node.children.sort { $0.size > $1.size }
-        
-        return node
-    }
-
-    private func makeLazyChildNode(for url: URL, generation: UUID) async -> FileNode? {
-        guard !Task.isCancelled, isCurrentContent(generation) else { return nil }
-        guard ScanResultIgnoreStore.shouldInclude(url),
-              !Self.shouldSkipFilesystemNode(url) else { return nil }
-
-        let values = try? url.resourceValues(forKeys: [
-            .isDirectoryKey,
-            .isPackageKey,
-            .isSymbolicLinkKey,
-            .fileSizeKey,
-            .fileAllocatedSizeKey,
-            .totalFileAllocatedSizeKey
-        ])
-        let isDirectory = (values?.isDirectory ?? false)
-            && !(values?.isPackage ?? false)
-            && !(values?.isSymbolicLink ?? false)
-
-        if isDirectory {
-            let immediateChildren = readableChildren(of: url, generation: generation)
-            let node = FileNode(
-                url: url,
-                name: Self.displayName(for: url),
-                size: await fastFolderSize(url, scanID: generation),
-                isDirectory: true,
-                childrenLoaded: immediateChildren.isEmpty,
-                itemCountHint: immediateChildren.count
-            )
-            return node
-        }
-
-        return FileNode(
-            url: url,
-            name: Self.displayName(for: url),
-            size: allocatedSize(from: values),
-            isDirectory: false
-        )
-    }
-
-    private func readableChildren(of url: URL, generation: UUID) -> [URL] {
-        guard let children = try? FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: [
-                .isDirectoryKey,
-                .isPackageKey,
-                .isSymbolicLinkKey,
-                .fileSizeKey,
-                .fileAllocatedSizeKey,
-                .totalFileAllocatedSizeKey
-            ],
-            options: []
-        ) else { recordCoverageIssue(url, generation: generation); return [] }
-
-        return children.filter {
-            ScanResultIgnoreStore.shouldInclude($0) && !Self.shouldSkipFilesystemNode($0)
-        }
-    }
-    
-    private func fastFolderSize(_ url: URL, scanID: UUID? = nil) async -> Int64 {
-        let generation = scanID ?? scanStateLock.withLock { contentGeneration }
-        let rootPath = url.standardizedFileURL.path
-        if let cached = scanStateLock.withLock({ contentGeneration == generation ? directorySizes[rootPath] : nil }) { return cached }
-        let worker = Task.detached(priority: .utility) { [weak self] () -> Int64 in
-            guard let self else { return 0 }
-            var sizes: [String: Int64] = [rootPath: 0]
-            guard let enumerator = FileManager.default.enumerator(at: url,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey,
-                    .fileSizeKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey], options: [],
-                errorHandler: { failed, _ in self.recordCoverageIssue(failed, generation: generation); return true }) else {
-                self.recordCoverageIssue(url, generation: generation)
-                return 0
-            }
-            while let file = enumerator.nextObject() as? URL {
-                guard !Task.isCancelled, self.isCurrentContent(generation) else { return 0 }
-                guard let values = try? file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey,
-                    .isRegularFileKey, .fileSizeKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey]) else {
-                    self.recordCoverageIssue(file, generation: generation); continue
-                }
-                if Self.shouldSkipFilesystemNode(file) || !ScanResultIgnoreStore.shouldInclude(file) {
-                    if values.isDirectory == true { enumerator.skipDescendants() }
-                    continue
-                }
-                if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
-                if values.isDirectory == true { sizes[file.standardizedFileURL.path, default: 0] += 0 }
-                else if values.isRegularFile == true {
-                    sizes[file.deletingLastPathComponent().standardizedFileURL.path, default: 0] += self.allocatedSize(from: values)
-                }
-            }
-            for path in sizes.keys.sorted(by: { $0.count > $1.count }) where path != rootPath {
-                let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
-                sizes[parent, default: 0] += sizes[path] ?? 0
-            }
-            guard !Task.isCancelled, self.isCurrentContent(generation) else { return 0 }
-            self.scanStateLock.withLock {
-                if self.contentGeneration == generation { self.directorySizes.merge(sizes) { _, new in new } }
-            }
-            return sizes[rootPath] ?? 0
-        }
-        return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
-    }
-
-    func invalidateCachedSizes() {
-        scanStateLock.withLock { contentGeneration = UUID(); directorySizes = [:] }
-    }
-    private func isCurrentContent(_ id: UUID) -> Bool { scanStateLock.withLock { contentGeneration == id } }
-    private func recordCoverageIssue(_ url: URL, generation: UUID) {
-        scanStateLock.withLock {
-            if contentGeneration == generation { _ = coverageIssues.insert(url.path) }
-        }
-    }
-
-    private func allocatedSize(from values: URLResourceValues?) -> Int64 {
-        Int64(
-            values?.totalFileAllocatedSize
-            ?? values?.fileAllocatedSize
-            ?? values?.fileSize
-            ?? 0
-        )
-    }
-
-    private func isScanActive(_ scanID: UUID) -> Bool {
-        scanStateLock.withLock { activeScanID == scanID }
-    }
-
-    private func finishScan(_ scanID: UUID) {
-        scanStateLock.withLock {
-            if activeScanID == scanID { activeScanID = nil }
-        }
-    }
-
-    private static func displayName(for url: URL) -> String {
-        let displayName = FileManager.default.displayName(atPath: url.path)
-        if !displayName.isEmpty { return displayName }
-        return url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-    }
-
-    /// Virtual/mount-point nodes can loop back into the same startup volume or
-    /// duplicate the APFS data volume. They are the only filesystem entries
-    /// excluded from otherwise fully dynamic directory enumeration.
-    private static func shouldSkipFilesystemNode(_ url: URL) -> Bool {
-        let path = url.standardizedFileURL.path
-        if ["/Volumes", "/dev", "/net", "/home", "/cores", "/.vol"].contains(path) {
-            return true
-        }
-        return path == "/System/Volumes" || path.hasPrefix("/System/Volumes/")
+        return result
     }
 }
