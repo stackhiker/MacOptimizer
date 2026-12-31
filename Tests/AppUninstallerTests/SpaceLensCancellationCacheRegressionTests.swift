@@ -9,6 +9,24 @@ final class SpaceLensCancellationCacheRegressionTests: XCTestCase {
     }
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
 
+    func testReadIssueReasonsDistinguishRestrictionsFromOtherFailures() {
+        XCTAssertEqual(SpaceLensReadIssue(path: "/a", code: EPERM).reason, .restricted)
+        XCTAssertEqual(SpaceLensReadIssue(path: "/b", code: EACCES).reason, .permissionDenied)
+        XCTAssertEqual(SpaceLensReadIssue(path: "/c", code: ENOENT).reason, .other)
+        XCTAssertEqual(SpaceLensReadIssue(path: "/d", code: EIO).reason, .other)
+    }
+
+    @MainActor func testMissingFolderReportsUnderlyingErrorAndNextScanClearsIt() async {
+        let missing = root.appendingPathComponent("missing")
+        let scanner = SpaceLensScanner()
+        await scanner.scan(targetURL: missing)
+        XCTAssertEqual(scanner.inaccessiblePaths, [missing.path])
+        XCTAssertEqual(scanner.readIssues.first?.code, ENOENT)
+
+        await scanner.scan(targetURL: root)
+        XCTAssertTrue(scanner.readIssues.isEmpty)
+    }
+
     @MainActor func testLazyExpansionReusesInitialDirectorySizeUntilExplicitInvalidation() async throws {
         let folder = root.appendingPathComponent("a/b/c/d")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

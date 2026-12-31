@@ -51,6 +51,22 @@ class FileNode: Identifiable, ObservableObject, Hashable {
     }
 }
 
+struct SpaceLensReadIssue: Identifiable {
+    enum Reason: CaseIterable { case restricted, permissionDenied, other }
+
+    let path: String
+    let code: Int32
+    var id: String { path }
+
+    var reason: Reason {
+        switch code {
+        case EPERM: return .restricted
+        case EACCES: return .permissionDenied
+        default: return .other
+        }
+    }
+}
+
 // MARK: - Scanner Service
 class SpaceLensScanner: ObservableObject {
     @Published var rootNode: FileNode?
@@ -59,7 +75,8 @@ class SpaceLensScanner: ObservableObject {
     @Published var currentPath = ""
     @Published var totalSize: Int64 = 0
     @Published private(set) var scannedItems = 0
-    @Published private(set) var inaccessiblePaths: [String] = []
+    @Published private(set) var readIssues: [SpaceLensReadIssue] = []
+    var inaccessiblePaths: [String] { readIssues.map(\.path) }
 
     private var index = SpaceLensIndex()
     private var pending = Set<FileNode>()
@@ -69,6 +86,7 @@ class SpaceLensScanner: ObservableObject {
         index = SpaceLensIndex()
         pending.removeAll()
         rootNode = nil
+        readIssues = []
         if isScanning {
             totalSize = 0
             scannedItems = 0
@@ -86,7 +104,6 @@ class SpaceLensScanner: ObservableObject {
         scanProgress = 0
         totalSize = 0
         scannedItems = 0
-        inaccessiblePaths = []
         let url = targetURL ?? FileManager.default.homeDirectoryForCurrentUser
         currentPath = url.path
 
@@ -114,7 +131,7 @@ class SpaceLensScanner: ObservableObject {
         guard index === work, isScanning else { return }
         guard !Task.isCancelled else { stopScan(); return }
         update(root, initial: listing, work: work)
-        inaccessiblePaths = work.issues
+        readIssues = work.issues
         scanProgress = 1
         isScanning = false
     }
@@ -178,7 +195,7 @@ class SpaceLensScanner: ObservableObject {
         guard !Task.isCancelled, index === work, !work.cancelled, !node.childrenLoaded else { return }
         attach(listing.nodes, to: node)
         resolvePending()
-        inaccessiblePaths = work.issues
+        readIssues = work.issues
     }
 
     @MainActor func invalidateCachedSizes() {
@@ -210,7 +227,7 @@ private final class SpaceLensIndex: @unchecked Sendable {
     private var sizes: [String: Summary] = [:]
     private var active: [String: Folder] = [:]
     private var priorityPath: String?
-    private var failures = Set<String>()
+    private var failures: [String: Int32] = [:]
     private var totals = (bytes: Int64(0), count: 0, path: "")
 
     init(ignored: Set<String> = []) {
@@ -219,7 +236,10 @@ private final class SpaceLensIndex: @unchecked Sendable {
 
     var cancelled: Bool { lock.withLock { stopped } }
     func cancel() { lock.withLock { stopped = true } }
-    var issues: [String] { lock.withLock { Array(failures) }.sorted() }
+    var issues: [SpaceLensReadIssue] {
+        let snapshot = lock.withLock { failures }
+        return snapshot.map { SpaceLensReadIssue(path: $0.key, code: $0.value) }.sorted { $0.path < $1.path }
+    }
     var progress: (bytes: Int64, count: Int, path: String) { lock.withLock { totals } }
     func prioritize(_ path: String) { lock.withLock { priorityPath = path } }
 
@@ -318,8 +338,8 @@ private final class SpaceLensIndex: @unchecked Sendable {
 
     private static let skipped: Set<String> = ["/Volumes", "/dev", "/net", "/home", "/cores", "/.vol", "/System/Volumes"]
 
-    private func recordFailure(_ path: String) {
-        lock.withLock { _ = failures.insert(path) }
+    private func recordFailure(_ path: String, code: Int32) {
+        lock.withLock { failures[path] = code }
     }
 
     private func read(_ path: String, limit: Int, isRoot: Bool = false) -> Listing {
@@ -327,8 +347,12 @@ private final class SpaceLensIndex: @unchecked Sendable {
         guard path != "/System/Volumes", !path.hasPrefix("/System/Volumes/") else { return result }
         // The selected root may be an alias such as /tmp. Never follow links below it.
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (isRoot ? 0 : O_NOFOLLOW))
-        guard fd >= 0 else { recordFailure(path); return result }
-        guard let handle = fdopendir(fd) else { close(fd); recordFailure(path); return result }
+        guard fd >= 0 else { recordFailure(path, code: errno); return result }
+        guard let handle = fdopendir(fd) else {
+            recordFailure(path, code: errno)
+            close(fd)
+            return result
+        }
         defer { closedir(handle) }
         let prefix = path == "/" ? "/" : path + "/"
         let checkMounts = path == "/" || path == "/System"
@@ -338,16 +362,17 @@ private final class SpaceLensIndex: @unchecked Sendable {
             visited += 1
             errno = 0
             guard let entry = readdir(handle) else {
-                if errno != 0 { recordFailure(path) }
+                if errno != 0 { recordFailure(path, code: errno) }
                 break
             }
             var info = stat()
             let name = withUnsafePointer(to: &entry.pointee.d_name) { bytes -> String? in
                 let raw = UnsafeRawPointer(bytes).assumingMemoryBound(to: CChar.self)
-                guard let name = String(validatingUTF8: raw) else { recordFailure(path); return nil }
+                guard let name = String(validatingUTF8: raw) else { recordFailure(path, code: EILSEQ); return nil }
                 guard name != ".", name != ".." else { return nil }
                 guard fstatat(fd, raw, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    recordFailure(prefix + name)
+                    let code = errno
+                    recordFailure(prefix + name, code: code)
                     return nil
                 }
                 return name

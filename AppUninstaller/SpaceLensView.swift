@@ -551,80 +551,72 @@ struct SpaceLensView: View {
 
     // MARK: - Results View
     var resultsView: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .topLeading) {
+        ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 0) {
+                resultsHeader
+                if !scanner.readIssues.isEmpty, let root = scanner.rootNode {
+                    SpaceLensCoverageNotice(root: root.url, issues: scanner.readIssues)
+                        .padding(.horizontal, 17)
+                        .padding(.bottom, 4)
+                }
+
                 HStack(spacing: 0) {
                     resultsDirectoryPane
                         .frame(width: 300)
 
-                    if let node = currentNode {
-                        ZStack {
-                            packedBubbleChart(
-                                for: node,
-                                size: CGSize(
-                                    width: max(1, geometry.size.width - 300),
-                                    height: max(1, geometry.size.height - 52)
-                                )
-                            )
-
-                            if loadingNodeIDs.contains(node.id) {
-                                directoryLoadingOverlay
-                            }
-                        }
-                    }
-                }
-                .padding(.top, 52)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    resultsHeader
-                    if !scanner.inaccessiblePaths.isEmpty {
-                        Text(loc.text("扫描范围不完整：\(scanner.inaccessiblePaths.count) 个路径无法读取", "Incomplete coverage: \(scanner.inaccessiblePaths.count) unreadable paths"))
-                            .font(.caption).foregroundColor(.orange)
-                            .help(scanner.inaccessiblePaths.prefix(12).joined(separator: "\n"))
-                    }
-                }
-
-                if !scanner.isScanning {
-                    let selectedSize = self.selectedSize
-                    CleanMyMacBottomActionSlot {
-                        CleanMyMacBottomActionCluster(accessoryOffset: CGSize(width: 82, height: 0)) {
-                            Button(action: prepareForRemoval) {
-                                CleanMyMacActionOrb(
-                                    title: loc.text("移除", "Remove"),
-                                    gradient: LinearGradient(
-                                        colors: [Color.white.opacity(selectedSize == 0 ? 0.04 : 0.14), Color.black.opacity(0.12)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    ),
-                                    glowColor: Color(red: 0.31, green: 0.84, blue: 0.76),
-                                    ringColor: Color(red: 0.31, green: 0.84, blue: 0.76),
-                                    disabled: selectedSize == 0
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(selectedSize == 0 || isRemoving)
-                        } accessory: {
-                            if selectedSize > 0 {
-                                Text(ByteCountFormatter.string(fromByteCount: selectedSize, countStyle: .file))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundColor(.white.opacity(0.72))
-                            }
+                    GeometryReader { chart in
+                        if let node = currentNode {
+                            packedBubbleChart(for: node, size: chart.size)
+                                .overlay {
+                                    if loadingNodeIDs.contains(node.id) {
+                                        directoryLoadingOverlay
+                                    }
+                                }
                         }
                     }
                 }
             }
-            .overlay {
-                if showRemoveConfirmation {
-                    RemoveConfirmationView(
-                        items: itemsToRemove,
-                        onCancel: {
-                            showRemoveConfirmation = false
-                        },
-                        onConfirm: {
-                            deleteSelectedItems()
+
+            if !scanner.isScanning {
+                let selectedSize = self.selectedSize
+                CleanMyMacBottomActionSlot {
+                    CleanMyMacBottomActionCluster(accessoryOffset: CGSize(width: 82, height: 0)) {
+                        Button(action: prepareForRemoval) {
+                            CleanMyMacActionOrb(
+                                title: loc.text("移除", "Remove"),
+                                gradient: LinearGradient(
+                                    colors: [Color.white.opacity(selectedSize == 0 ? 0.04 : 0.14), Color.black.opacity(0.12)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                glowColor: Color(red: 0.31, green: 0.84, blue: 0.76),
+                                ringColor: Color(red: 0.31, green: 0.84, blue: 0.76),
+                                disabled: selectedSize == 0
+                            )
                         }
-                    )
+                        .buttonStyle(.plain)
+                        .disabled(selectedSize == 0 || isRemoving)
+                    } accessory: {
+                        if selectedSize > 0 {
+                            Text(ByteCountFormatter.string(fromByteCount: selectedSize, countStyle: .file))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.white.opacity(0.72))
+                        }
+                    }
                 }
+            }
+        }
+        .overlay {
+            if showRemoveConfirmation {
+                RemoveConfirmationView(
+                    items: itemsToRemove,
+                    onCancel: {
+                        showRemoveConfirmation = false
+                    },
+                    onConfirm: {
+                        deleteSelectedItems()
+                    }
+                )
             }
         }
     }
@@ -718,38 +710,59 @@ struct SpaceLensView: View {
     private var breadcrumbPath: some View {
         let path = navigationStack + (currentNode.map { [$0] } ?? [])
 
-        return ScrollView(.horizontal, showsIndicators: false) {
+        return ViewThatFits(in: .horizontal) {
             HStack(spacing: 4) {
-                ForEach(Array(path.enumerated()), id: \.element.id) { index, node in
-                    Button {
-                        navigateToBreadcrumb(index, in: path)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if let icon = iconForFile(node) {
-                                Image(nsImage: icon)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 17, height: 17)
-                            }
-
-                            Text(FileManager.default.displayName(atPath: node.url.path))
-                                .font(.system(size: 12, weight: index == path.count - 1 ? .semibold : .medium))
-                                .foregroundColor(.white.opacity(index == path.count - 1 ? 0.90 : 0.66))
-                                .lineLimit(1)
-                        }
+                ForEach(Array(navigationStack.enumerated()), id: \.element.id) { index, node in
+                    Button { navigateToBreadcrumb(index, in: path) } label: {
+                        breadcrumbLabel(node)
                     }
                     .buttonStyle(.plain)
-
-                    if index < path.count - 1 {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.34))
-                    }
+                    breadcrumbSeparator
                 }
+                if let currentNode { breadcrumbLabel(currentNode) }
             }
-            .padding(.leading, 3)
+            .fixedSize(horizontal: true, vertical: false)
+
+            // Keep the current folder visible and all ancestors reachable on long paths.
+            HStack(spacing: 4) {
+                if !navigationStack.isEmpty {
+                    Menu {
+                        ForEach(Array(navigationStack.enumerated().reversed()), id: \.element.id) { index, node in
+                            Button(node.name) { navigateToBreadcrumb(index, in: path) }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    breadcrumbSeparator
+                }
+                if let currentNode { breadcrumbLabel(currentNode) }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var breadcrumbSeparator: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 8, weight: .semibold))
+            .foregroundColor(.white.opacity(0.34))
+    }
+
+    private func breadcrumbLabel(_ node: FileNode) -> some View {
+        let isCurrent = node.id == currentNode?.id
+        return HStack(spacing: 4) {
+            if let icon = iconForFile(node) {
+                Image(nsImage: icon).resizable().scaledToFit().frame(width: 17, height: 17)
+            }
+            Text(FileManager.default.displayName(atPath: node.url.path))
+                .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
+                .foregroundColor(.white.opacity(isCurrent ? 0.90 : 0.66))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .help(node.url.path)
     }
 
     private var directoryLoadingOverlay: some View {
@@ -962,8 +975,8 @@ struct SpaceLensView: View {
                 viewState = 2
             }
             let stopped = Task.isCancelled || scanner.rootNode == nil || contentRequestID != requestID
-            OperationCenter.shared.finish(id: operation, state: stopped ? .cancelled : (scanner.inaccessiblePaths.isEmpty ? .completed : .failed),
-                detail: stopped ? loc.text("扫描已停止", "Scan stopped") : loc.text("无法访问 \(scanner.inaccessiblePaths.count) 个路径", "\(scanner.inaccessiblePaths.count) inaccessible paths"))
+            OperationCenter.shared.finish(id: operation, state: stopped ? .cancelled : (scanner.readIssues.isEmpty ? .completed : .failed),
+                detail: stopped ? loc.text("扫描已停止", "Scan stopped") : loc.text("无法访问 \(scanner.readIssues.count) 个路径", "\(scanner.readIssues.count) inaccessible paths"))
             if !stopped { playScanCompleteSound() }
         }
         withAnimation {
@@ -1153,6 +1166,93 @@ struct SpaceLensView: View {
         cleanupResults = nil
         failedFiles = []
         scanner.stopScan()
+    }
+}
+
+// The count belongs to the scan root, even when browsing a deeper folder.
+struct SpaceLensCoverageNotice: View {
+    let root: URL
+    let issues: [SpaceLensReadIssue]
+    @ObservedObject private var loc = LocalizationManager.shared
+    @State private var showDetails = false
+    @State private var selectedReason: SpaceLensReadIssue.Reason?
+
+    var body: some View {
+        Button { showDetails = true } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.yellow)
+                Text(loc.text(
+                    simplifiedChinese: "本次扫描有 \(issues.count) 个路径无法读取",
+                    traditionalChinese: "本次掃描有 \(issues.count) 個路徑無法讀取",
+                    english: "Unreadable paths in this scan · \(issues.count)",
+                    japanese: "今回のスキャンで読み取れなかったパスは \(issues.count) 件です",
+                    korean: "이번 검사에서 경로 \(issues.count)개를 읽지 못했습니다",
+                    russian: "Недоступные пути при сканировании · \(issues.count)"
+                ))
+                Image(systemName: "chevron.right").font(.caption2)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: false, vertical: true)
+        .popover(isPresented: $showDetails) { details }
+    }
+
+    private var details: some View {
+        let groups = Dictionary(grouping: issues, by: \.reason)
+        let reasons = SpaceLensReadIssue.Reason.allCases.filter { groups[$0] != nil }
+        let selection = selectedReason.flatMap { groups[$0] != nil ? $0 : nil } ?? reasons.first ?? .other
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(loc.text(simplifiedChinese: "扫描范围", traditionalChinese: "掃描範圍", english: "Scan location",
+                          japanese: "スキャン範囲", korean: "검사 위치", russian: "Область сканирования"))
+                .font(.headline)
+            Text(root.path).lineLimit(2).truncationMode(.middle).help(root.path)
+                .textSelection(.enabled).foregroundStyle(.secondary)
+            Picker("", selection: Binding(get: { selection }, set: { selectedReason = $0 })) {
+                ForEach(reasons, id: \.self) { reason in
+                    Text("\(title(for: reason)) · \(groups[reason]?.count ?? 0)").tag(reason)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(groups[selection] ?? []) { issue in
+                        Text(issue.path).textSelection(.enabled)
+                        if issue.reason == .other {
+                            Text(NSError(domain: NSPOSIXErrorDomain, code: Int(issue.code)).localizedDescription)
+                                .foregroundStyle(.secondary)
+                        }
+                        Divider()
+                    }
+                }
+            }
+            .id(selection)
+            .frame(height: 230)
+        }
+        .font(.callout)
+        .padding(18)
+        .frame(width: 460)
+    }
+
+    private func title(for reason: SpaceLensReadIssue.Reason) -> String {
+        switch reason {
+        case .restricted:
+            return loc.text(simplifiedChinese: "系统限制", traditionalChinese: "系統限制", english: "Restricted",
+                            japanese: "システムの制限", korean: "시스템 제한", russian: "Ограничения")
+        case .permissionDenied:
+            return loc.text(simplifiedChinese: "权限不足", traditionalChinese: "權限不足", english: "Access denied",
+                            japanese: "権限不足", korean: "권한 부족", russian: "Нет доступа")
+        case .other:
+            return loc.text(simplifiedChinese: "其他原因", traditionalChinese: "其他原因", english: "Other",
+                            japanese: "その他", korean: "기타", russian: "Прочее")
+        }
     }
 }
 
