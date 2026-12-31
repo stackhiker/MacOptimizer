@@ -1,281 +1,177 @@
 import Foundation
 import AppKit
 
-/// Scans and manages installed applications on the system
-/// 
-/// This class implements several performance optimizations:
-/// 1. **Background Thread I/O**: All file operations run on background threads
-/// 2. **Caching**: Directory sizes are cached for 5 minutes
-/// 3. **Batch Processing**: Large directories are processed in batches to prevent memory spikes
-/// 4. **Batched UI Updates**: Multiple state changes are batched into single MainActor call
-/// 5. **Sequential Task Execution**: File operations are queued sequentially to prevent contention
-/// 
-/// **Performance Requirements**:
-/// - Requirement 1.1: Perform all I/O operations on background threads
-/// - Requirement 1.2: Cache directory sizes and reuse within 5 minutes
-/// - Requirement 1.3: Process files in batches of 1,000 to prevent memory spikes
-/// - Requirement 2.1: Batch multiple state changes into single MainActor call
-/// 
-/// **Performance Impact**:
-/// - Original implementation: ~1 second to scan applications
-/// - Optimized implementation: ~200-300ms to scan applications
-/// - Improvement: 3-5x faster
-/// 
-/// **Key Optimizations**:
-/// 1. All file I/O happens on background thread via BackgroundTaskQueue
-/// 2. Directory sizes are cached with 5-minute TTL
-/// 3. Large directories are processed in batches of 50 apps
-/// 4. UI updates are batched to single MainActor call
-/// 5. Performance is monitored with PerformanceMonitor
+/// Publish the complete application inventory before walking any bundle contents.
+/// Callers awaiting scanApplications still receive the fully sized inventory.
 class AppScanner: NSObject, ObservableObject {
     @Published var apps: [InstalledApp] = []
     @Published var isScanning = false
-    
-    /// Cache for directory sizes (50MB limit, 5-minute TTL)
-    /// This prevents recalculating sizes for the same apps repeatedly
-    private let sizeCache = CacheManager<String, Int64>(maxSizeBytes: 50 * 1024 * 1024)
-    
-    /// Queue for sequential background task execution
-    /// Ensures file I/O operations don't run concurrently and cause resource contention
-    private let taskQueue = BackgroundTaskQueue()
-    
-    /// Batches multiple UI updates into single MainActor calls
-    /// Reduces context switches and improves responsiveness
-    private let uiUpdater = BatchedUIUpdater()
+    @Published private(set) var isDiscovering = false
 
-    /// Reuse one scanner so its five-minute result cache survives row scans and
-    /// module switches instead of being discarded for every application.
+    private let applicationDirectories: [URL]
+    private let sizeCache = CacheManager<String, Int64>(maxSizeBytes: 50 * 1024 * 1024)
+    private let uiUpdater = BatchedUIUpdater()
     private let residualScanner: ResidualFileScanner
     @MainActor private var applicationScanTask: Task<Void, Never>?
     @MainActor private var applicationScanID: UUID?
+    @MainActor private var sizeQueue: [InstalledApp] = []
     @MainActor private var residualTasks: [UUID: Task<Void, Never>] = [:]
     @MainActor private var scannedResidualApps: [UUID: Date] = [:]
 
-    init(residualScanner: ResidualFileScanner = ResidualFileScanner()) {
+    init(residualScanner: ResidualFileScanner = ResidualFileScanner(),
+         applicationDirectories: [URL] = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+         ]) {
         self.residualScanner = residualScanner
+        self.applicationDirectories = applicationDirectories
         super.init()
     }
-    
-    /// Monitors operation performance and identifies bottlenecks
-    /// Logs warnings for operations exceeding 500ms threshold
-    private let performanceMonitor = PerformanceMonitor()
-    
-    /// Scans all installed applications on the system
-    /// 
-    /// This method implements the optimized scanning pattern:
-    /// 1. Measures performance with PerformanceMonitor
-    /// 2. Enqueues all I/O work on BackgroundTaskQueue for sequential execution
-    /// 3. Processes files in batches to prevent memory spikes
-    /// 4. Batches UI update into single MainActor call
-    /// 
-    /// **Performance Characteristics**:
-    /// - Typical scan time: 200-300ms (vs 1000ms+ in original)
-    /// - Memory usage: Stable due to batch processing
-    /// - UI responsiveness: Maintained throughout scan
-    /// 
-    /// **Key Optimizations**:
-    /// - All file I/O on background thread (no UI blocking)
-    /// - Batch processing prevents memory spikes
-    /// - Single MainActor call reduces context switches
-    /// - Performance monitoring identifies bottlenecks
+
     @MainActor
-    func scanApplications() async {
-        if let task = applicationScanTask {
-            await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    func loadApplicationsIfNeeded() async {
+        if apps.isEmpty {
+            await scanApplications()
+        } else if apps.contains(where: \.isSizePending) {
+            // A module switch interrupted sizing. Keep row identities and user choices.
+            await scanApplications(resume: true)
+        }
+    }
+
+    @MainActor
+    func scanApplications(resume: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        if let task = applicationScanTask, !task.isCancelled {
+            await task.value
             return
         }
         let id = UUID()
         applicationScanID = id
-        let task = Task { await self.performApplicationScan() }
+        isScanning = true
+        isDiscovering = !resume
+        let task = Task { @MainActor in
+            if !resume {
+                let inventory = await self.discoverApplications()
+                guard !Task.isCancelled, self.applicationScanID == id else { return }
+                self.apps = inventory
+                self.isDiscovering = false
+            }
+            await self.fillSizes(scanID: id)
+        }
         applicationScanTask = task
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         if applicationScanID == id {
-            applicationScanTask = nil
-            applicationScanID = nil
-            isScanning = false
+            finishApplicationScan()
         }
     }
 
-    private func performApplicationScan() async {
-        let token = performanceMonitor.startMeasuring("scanApplications")
-        defer { performanceMonitor.endMeasuring(token) }
-        
-        await MainActor.run {
-            self.isScanning = true
-        }
-        
-        // Perform all I/O and processing on background thread
-        // This prevents blocking the main thread and keeps UI responsive
-        let scannedApps: [InstalledApp] = (try? await taskQueue.enqueue { [weak self] in
-            guard let self = self else { return [InstalledApp]() }
-            
-            var scannedApps: [InstalledApp] = []
-            let fileManager = FileManager.default
-            let applicationPaths = [
-                "/Applications",
-                fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
-            ]
-            
-            for applicationPath in applicationPaths {
-                guard !Task.isCancelled else { return [] }
-                guard fileManager.fileExists(atPath: applicationPath) else { continue }
-                
-                do {
-                    let contents = try fileManager.contentsOfDirectory(atPath: applicationPath)
-                    
-                    // Process in batches to prevent memory spikes
-                    // Large directories (>1000 apps) are processed in chunks of 50
-                    // This allows garbage collection to run between batches
-                    let batchSize = 50
-                    for batch in contents.chunked(into: batchSize) {
-                        for item in batch {
-                            guard !Task.isCancelled else { return [] }
-                            let fullPath = (applicationPath as NSString).appendingPathComponent(item)
-                            let url = URL(fileURLWithPath: fullPath)
-                            
-                            // Check if it's an app bundle
-                            guard item.hasSuffix(".app") else { continue }
-                            
-                            if let app = await self.loadApplication(from: url) {
-                                scannedApps.append(app)
-                            }
-                        }
-                    }
-                } catch {
-                    continue
-                }
-            }
-            
-            // Remove duplicates and sort
-            let uniqueApps = Array(Set(scannedApps))
-            return uniqueApps.sorted { $0.name < $1.name }
-        }) ?? []
-        
-        // Single MainActor call to update UI
-        // This reduces context switches from potentially 100+ to just 1
-        // All state changes are applied atomically
-        guard !Task.isCancelled else { return }
-        await MainActor.run { self.apps = scannedApps }
+    @MainActor
+    private func finishApplicationScan() {
+        applicationScanTask = nil
+        applicationScanID = nil
+        sizeQueue.removeAll()
+        isDiscovering = false
+        isScanning = false
     }
-    
-    /// Loads application information from a bundle URL
-    private func loadApplication(from url: URL) async -> InstalledApp? {
-        let fileManager = FileManager.default
-        let infoPlistPath = url.appendingPathComponent("Contents/Info.plist").path
-        
-        guard fileManager.fileExists(atPath: infoPlistPath),
-              let infoPlist = NSDictionary(contentsOfFile: infoPlistPath) else {
+
+    private func discoverApplications() async -> [InstalledApp] {
+        var inventory: [InstalledApp] = []
+        for directory in applicationDirectories {
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil
+            ) else { continue }
+            for url in items where url.pathExtension == "app" {
+                guard !Task.isCancelled else { return [] }
+                if let app = loadApplication(from: url) { inventory.append(app) }
+            }
+        }
+        return inventory.sorted { $0.name < $1.name }
+    }
+
+    private func loadApplication(from url: URL) -> InstalledApp? {
+        guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) else {
             return nil
         }
-        
-        let name = (infoPlist["CFBundleName"] as? String) ?? url.deletingPathExtension().lastPathComponent
-        let bundleIdentifier = infoPlist["CFBundleIdentifier"] as? String
-        guard !UninstallTargetPolicy.isProtectedApp(url, bundleID: bundleIdentifier) else { return nil }
-        let version = infoPlist["CFBundleShortVersionString"] as? String
-        
-        // Get app icon using NSWorkspace for accurate icon retrieval
-        // This handles all icon formats: .icns, Asset Catalogs, and system defaults
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        
-        // Get app size with caching
-        let size = await getDirectorySize(url)
-        
-        // Determine vendor
-        let vendor = bundleIdentifier?.components(separatedBy: ".").dropLast().joined(separator: ".") ?? "Unknown"
-        
-        // Check if it's from App Store
-        let isAppStore = fileManager.fileExists(atPath: url.appendingPathComponent("Contents/_MASReceipt").path)
-        
-        return InstalledApp(
-            name: name,
+        let bundleID = info["CFBundleIdentifier"] as? String
+        guard !UninstallTargetPolicy.isProtectedApp(url, bundleID: bundleID) else { return nil }
+        let cached = sizeCache.get(url.path)
+        let app = InstalledApp(
+            name: (info["CFBundleName"] as? String) ?? url.deletingPathExtension().lastPathComponent,
             path: url,
-            bundleIdentifier: bundleIdentifier,
-            icon: icon,
-            size: size,
-            vendor: vendor,
-            isAppStore: isAppStore,
-            version: version
+            bundleIdentifier: bundleID,
+            icon: NSWorkspace.shared.icon(forFile: url.path),
+            size: cached ?? 0,
+            vendor: bundleID?.components(separatedBy: ".").dropLast().joined(separator: ".") ?? "Unknown",
+            isAppStore: FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/_MASReceipt").path),
+            version: info["CFBundleShortVersionString"] as? String
         )
+        app.isSizePending = cached == nil
+        return app
     }
-    
-    /// Calculates the total size of a directory with caching
-    /// 
-    /// This method implements the caching pattern:
-    /// 1. Check cache first (O(1) lookup)
-    /// 2. If not cached, calculate on background thread
-    /// 3. Cache result for 5 minutes
-    /// 4. Return cached result on subsequent calls
-    /// 
-    /// **Performance Impact**:
-    /// - First call: 100-500ms (depends on directory size)
-    /// - Subsequent calls within 5 minutes: <1ms (cache hit)
-    /// - Cache hit rate: Typically 80-90% for normal usage
-    /// 
-    /// **Why 5 Minutes?**
-    /// - Short enough to catch real changes (user deletes files)
-    /// - Long enough to avoid recalculation for repeated operations
-    /// - Balances freshness vs performance
-    /// 
-    /// **Memory Usage**:
-    /// - Each cache entry: ~100 bytes
-    /// - 1000 apps: ~100KB cache overhead
-    /// - 50MB cache limit: Can store ~500,000 entries
-    private func getDirectorySize(_ url: URL) async -> Int64 {
-        let cacheKey = url.path
-        
-        // Check cache first - O(1) lookup
-        // This is the fast path for repeated operations
-        if let cachedSize = sizeCache.get(cacheKey) {
-            return cachedSize
-        }
-        
-        // Calculate size on background thread
-        // This prevents blocking the main thread
-        let task = Task.detached(priority: .utility) {
-            
-            let fileManager = FileManager.default
-            var size: Int64 = 0
-            
-            // Enumerate all files in directory recursively
-            if let enumerator = fileManager.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) {
-                while let file = enumerator.nextObject() as? URL {
-                    if Task.isCancelled { break }
-                    do {
-                        let attributes = try file.resourceValues(forKeys: [.fileSizeKey])
-                        if let fileSize = attributes.fileSize {
-                            size += Int64(fileSize)
-                        }
-                    } catch {
-                        continue
-                    }
-                }
+
+    @MainActor
+    func prioritizeSize(of app: InstalledApp) {
+        guard let index = sizeQueue.firstIndex(of: app) else { return }
+        let next = sizeQueue.remove(at: index)
+        sizeQueue.append(next)
+    }
+
+    @MainActor
+    private func fillSizes(scanID: UUID) async {
+        guard !Task.isCancelled, applicationScanID == scanID else { return }
+        sizeQueue = apps.reversed().filter(\.isSizePending)
+        // Keep at most three walks active, including when prioritizing a search or selection.
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<min(3, sizeQueue.count) {
+                group.addTask(priority: .utility) { await self.processSizeQueue(scanID: scanID) }
             }
-            
-            return size
         }
-        let size = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        guard !Task.isCancelled else { return 0 }
-        
-        // Cache the result for 5 minutes (300 seconds)
-        // This allows the cache to be reused for repeated operations
-        // while still catching real changes to the filesystem
-        sizeCache.set(cacheKey, value: size, ttl: 300)
-        
-        return size
     }
-    
-    /// Refreshes the size of a specific application
+
+    @MainActor
+    private func processSizeQueue(scanID: UUID) async {
+        while !Task.isCancelled, applicationScanID == scanID, let app = sizeQueue.popLast() {
+            await refreshAppSize(for: app)
+        }
+    }
+
+    // Nonisolated so each worker walks its bundle off the main actor.
+    func measureBundle(at url: URL) async -> (size: Int64, complete: Bool) {
+        if let size = AppBundleSize.measure(url) { return (size, true) }
+        // Preserve the previous best-effort result on unreadable/changing bundles.
+        // Neither partial nor cancelled measurements belong in the cache.
+        var size: Int64 = 0
+        guard !Task.isCancelled, let files = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: [.fileSizeKey]
+        ) else { return (0, false) }
+        while !Task.isCancelled, let file = files.nextObject() as? URL {
+            if let bytes = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               bytes >= 0, Int64(bytes) <= Int64.max - size {
+                size += Int64(bytes)
+            }
+        }
+        return (size, false)
+    }
+
+    @MainActor
     func refreshAppSize(for app: InstalledApp) async {
-        let token = performanceMonitor.startMeasuring("refreshAppSize")
-        defer { performanceMonitor.endMeasuring(token) }
-        
-        let newSize = await getDirectorySize(app.path)
-        
-        await uiUpdater.batch {
-            app.size = newSize
+        let scanID = applicationScanID
+        if let cached = sizeCache.get(app.path.path) {
+            app.size = cached
+        } else {
+            let result = await measureBundle(at: app.path)
+            guard !Task.isCancelled, applicationScanID == scanID, apps.contains(app) else { return }
+            if result.complete { sizeCache.set(app.path.path, value: result.size, ttl: 300) }
+            app.size = result.size
+        }
+        app.isSizePending = false
+        // Rows observe their app directly. Refresh the parent for selection totals
+        // and actions when a requested app finishes ahead of the rest.
+        if residualTasks[app.id] != nil || scannedResidualApps[app.id] != nil {
+            objectWillChange.send()
         }
     }
-    
+
     /// Removes an application from the list
     func removeFromList(app: InstalledApp) async {
         await uiUpdater.batch {
@@ -293,6 +189,7 @@ class AppScanner: NSObject, ObservableObject {
         let completed = Set(result.completedPaths.map { $0.standardizedFileURL.path })
         app.residualFiles.removeAll { completed.contains($0.path.standardizedFileURL.path) }
         if result.appRemoved {
+            sizeQueue.removeAll { $0.id == app.id }
             apps.removeAll { $0.id == app.id }
         }
     }
@@ -300,6 +197,7 @@ class AppScanner: NSObject, ObservableObject {
     /// Share a single in-flight scan and load only apps requested by the UI.
     @MainActor
     func scanResidualFiles(for app: InstalledApp) async {
+        prioritizeSize(of: app)
         if let task = residualTasks[app.id] {
             await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
             return
@@ -333,24 +231,14 @@ class AppScanner: NSObject, ObservableObject {
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         residualTasks[app.id] = nil
         app.isScanning = false
+        objectWillChange.send()
     }
 
     @MainActor
     func cancelScanning() {
         applicationScanTask?.cancel()
+        if applicationScanTask != nil { finishApplicationScan() }
         for task in residualTasks.values { task.cancel() }
     }
 
-}
-
-
-// MARK: - Helper Extensions
-
-extension Array {
-    /// Chunks array into smaller arrays of specified size
-    func chunked(into size: Int) -> [[Element]] {
-        stride(from: 0, to: count, by: size).map {
-            Array(self[$0..<Swift.min($0 + size, count)])
-        }
-    }
 }

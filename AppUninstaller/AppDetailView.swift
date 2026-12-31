@@ -29,6 +29,10 @@ struct AppDetailView: View {
         app.residualFiles.filter { $0.isSelected }.reduce(0) { $0 + $1.size }
     }
     
+    private var waitingForSize: Bool {
+        includeApp && app.isSizePending
+    }
+
     var totalDeleteSize: Int64 {
         selectedFilesSize + (includeApp ? app.size : 0)
     }
@@ -339,7 +343,7 @@ struct AppDetailView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.tertiaryText)
                     
-                    Text(ByteCountFormatter.string(fromByteCount: totalDeleteSize, countStyle: .file))
+                    Text(waitingForSize ? "…" : ByteCountFormatter.string(fromByteCount: totalDeleteSize, countStyle: .file))
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(GradientStyles.uninstaller)
                 }
@@ -347,7 +351,7 @@ struct AppDetailView: View {
                 
                 // 删除按钮
                 Button(action: {
-                    guard !app.isScanning else { return }
+                    guard !app.isScanning, !waitingForSize else { return }
                     onDelete(includeApp, moveToTrash)
                 }) {
                     HStack(spacing: 8) {
@@ -373,7 +377,7 @@ struct AppDetailView: View {
                     }
                 }
                 .buttonStyle(PrimaryButtonStyle(isDestructive: includeApp))
-                .disabled(app.isScanning || (selectedFilesCount == 0 && !includeApp))
+                .disabled(app.isScanning || waitingForSize || (selectedFilesCount == 0 && !includeApp))
             }
             .padding(24)
             .background(Color.cardBackground)

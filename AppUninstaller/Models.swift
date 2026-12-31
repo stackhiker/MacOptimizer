@@ -68,6 +68,7 @@ class InstalledApp: Identifiable, ObservableObject, Hashable, @unchecked Sendabl
     let isAppStore: Bool
     let version: String?
     @Published var size: Int64
+    @Published var isSizePending = false
     @Published var residualFiles: [ResidualFile] = []
     @Published var isScanning: Bool = false
     @Published var isSelected: Bool = false
@@ -88,7 +89,7 @@ class InstalledApp: Identifiable, ObservableObject, Hashable, @unchecked Sendabl
     }
     
     var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        isSizePending ? "…" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
     
     var formattedResidualSize: String {

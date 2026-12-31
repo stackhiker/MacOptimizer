@@ -69,7 +69,7 @@ struct UninstallerReplicaView: View {
             if detailedApp == nil {
                 CleanMyMacBottomActionSlot {
                     CleanMyMacBottomActionCluster {
-                        orbButton(disabled: currentSelectionCount == 0)
+                        orbButton(disabled: currentSelectionCount == 0 || selectionSizePending)
                     } accessory: {
                         if currentSelectionCount > 0 {
                             Text(selectionSummary)
@@ -80,9 +80,13 @@ struct UninstallerReplicaView: View {
                 }
             }
         }
-        .task { await loadApplicationsIfNeeded() }
-        .task(id: category) {
-            if category == .leftovers { await loadLeftovers() }
+        .task { await appScanner.loadApplicationsIfNeeded() }
+        .task(id: category == .leftovers && !appScanner.isDiscovering) {
+            if category == .leftovers && !appScanner.isDiscovering { await loadLeftovers() }
+        }
+        .onChange(of: searchText) { _ in prioritizeSearchResult() }
+        .onChange(of: appScanner.isDiscovering) { discovering in
+            if !discovering { prioritizeSearchResult() }
         }
         .task(id: detailedApp?.id) {
             if let app = detailedApp { await appScanner.scanResidualFiles(for: app) }
@@ -260,6 +264,14 @@ struct UninstallerReplicaView: View {
                 .padding(.horizontal, 20)
 
             HStack {
+                if appScanner.isScanning && !appScanner.isDiscovering && category != .leftovers {
+                    ProgressView().controlSize(.mini)
+                    Text(loc.text(
+                        simplifiedChinese: "正在计算应用大小…", traditionalChinese: "正在計算應用程式大小…",
+                        english: "Calculating app sizes…", japanese: "アプリのサイズを計算中…",
+                        korean: "앱 크기 계산 중…", russian: "Подсчёт размеров приложений…"
+                    ))
+                }
                 Spacer()
                 Text(localized("排序方式按 名称", "Sort by Name"))
                 Image(systemName: "chevron.down")
@@ -270,7 +282,7 @@ struct UninstallerReplicaView: View {
             .padding(.top, 38)
             .padding(.horizontal, 20)
 
-            if appScanner.isScanning || isLoadingRelatedFiles && appScanner.apps.isEmpty {
+            if appScanner.isDiscovering || (category == .leftovers && isLoadingRelatedFiles) {
                 loadingView
             } else if category == .leftovers {
                 leftoverList
@@ -281,11 +293,12 @@ struct UninstallerReplicaView: View {
     }
 
     private var panelHeader: some View {
-        ZStack(alignment: .topLeading) {
+        HStack(spacing: 12) {
             Text(localized("卸载器", "Uninstaller"))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.white.opacity(0.56))
-                .offset(x: 135)
+                .fixedSize()
+            Spacer(minLength: 0)
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 10, weight: .medium))
@@ -295,11 +308,12 @@ struct UninstallerReplicaView: View {
                     .foregroundColor(.white.opacity(0.80))
             }
             .padding(.horizontal, 10)
-            .frame(width: 200, height: 30)
+            .frame(maxWidth: 200)
+            .frame(height: 30)
             .background(Color.black.opacity(0.17), in: RoundedRectangle(cornerRadius: 8))
-            .offset(x: 255)
         }
-        .frame(height: 30)
+        .padding(.leading, 20)
+        .padding(.trailing, 168) // Reserve space for the global assistant button.
         .padding(.top, 14)
     }
 
@@ -307,7 +321,13 @@ struct UninstallerReplicaView: View {
         VStack(spacing: 10) {
             Spacer()
             ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white)).scaleEffect(0.72)
-            Text(localized("正在扫描应用程序及关联文件…", "Scanning apps and related files…"))
+            Text(appScanner.isDiscovering
+                 ? loc.text(simplifiedChinese: "正在读取应用列表…", traditionalChinese: "正在讀取應用程式列表…",
+                            english: "Loading applications…", japanese: "アプリ一覧を読み込み中…",
+                            korean: "앱 목록 불러오는 중…", russian: "Загрузка списка приложений…")
+                 : loc.text(simplifiedChinese: "正在查找残留项…", traditionalChinese: "正在尋找殘留項目…",
+                            english: "Looking for leftovers…", japanese: "残存ファイルを検索中…",
+                            korean: "남은 파일 찾는 중…", russian: "Поиск остаточных файлов…"))
                 .font(.system(size: 11))
                 .foregroundColor(.white.opacity(0.48))
             Spacer()
@@ -316,12 +336,13 @@ struct UninstallerReplicaView: View {
     }
 
     private var appList: some View {
-        ScrollView(showsIndicators: false) {
+        let results = filteredApps
+        return ScrollView(showsIndicators: false) {
             LazyVStack(spacing: 0) {
-                ForEach(filteredApps) { app in
+                ForEach(results) { app in
                     appRow(app)
                 }
-                if filteredApps.isEmpty {
+                if results.isEmpty {
                     emptyState
                 }
             }
@@ -541,12 +562,19 @@ struct UninstallerReplicaView: View {
         category == .leftovers ? selectedLeftoverIDs.count : selectedAppIDs.count
     }
 
+    private var selectionSizePending: Bool {
+        category != .leftovers && appScanner.apps.contains { selectedAppIDs.contains($0.id) && $0.isSizePending }
+    }
+
     private var selectionSummary: String {
         if category == .leftovers {
             let size = leftovers.filter { selectedLeftoverIDs.contains($0.id) }.reduce(0) { $0 + $1.size }
             return "\(selectedLeftoverIDs.count) \(localized("个项目", "items")) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
         }
         let apps = appScanner.apps.filter { selectedAppIDs.contains($0.id) }
+        if selectionSizePending {
+            return "\(apps.count) \(localized("个应用程序", "apps")) · …"
+        }
         let size = apps.reduce(Int64(0)) { total, app in
             total + app.size + app.residualFiles.reduce(Int64(0)) { $0 + ($1.isSelected ? $1.size : 0) }
         }
@@ -578,8 +606,9 @@ struct UninstallerReplicaView: View {
     }
 
     @MainActor
-    private func loadApplicationsIfNeeded() async {
-        if appScanner.apps.isEmpty { await appScanner.scanApplications() }
+    private func prioritizeSearchResult() {
+        guard !searchText.isEmpty, let first = filteredApps.first else { return }
+        appScanner.prioritizeSize(of: first)
     }
 
     @MainActor
@@ -635,6 +664,7 @@ struct UninstallerReplicaView: View {
 
     @MainActor
     private func removeSelection() async {
+        guard !selectionSizePending else { return }
         isRemoving = true
         resultFailures = []
         if category == .leftovers {
@@ -686,7 +716,7 @@ struct UninstallerReplicaView: View {
     private func removeSingleApp(_ app: InstalledApp, includeApp: Bool, moveToTrash: Bool) async {
         // Details have already shown the selection. An empty list is valid and
         // must not cause another scan to add unreviewed paths after confirmation.
-        guard !app.isScanning else { return }
+        guard !app.isScanning, !(includeApp && app.isSizePending) else { return }
         isRemoving = true
         let result = await fileRemover.removeApp(app, includeApp: includeApp, moveToTrash: moveToTrash)
         appScanner.applyRemovalResult(result, to: app)
@@ -776,7 +806,7 @@ private struct UninstallerReplicaAppRow: View {
             }
             .buttonStyle(.plain)
 
-            Text(ByteCountFormatter.string(fromByteCount: app.size + app.totalResidualSize, countStyle: .file))
+            Text(app.isSizePending ? "…" : ByteCountFormatter.string(fromByteCount: app.size + app.totalResidualSize, countStyle: .file))
                 .font(.system(size: 10.5))
                 .foregroundColor(.white.opacity(0.60))
                 .frame(width: 68, alignment: .trailing)
